@@ -82,6 +82,8 @@ try:
 except ImportError:
     import spack.util.filesystem as fs
 
+__all__ = ["fs"]
+
 try:
     import spack.llnl.util.tty as tty
 

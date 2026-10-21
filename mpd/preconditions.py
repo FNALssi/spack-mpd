@@ -103,8 +103,7 @@ def check_active(conditions):
     # from the development environment of the selected project.
     if not should_be_active and active_env_name == project_env_name:
         return (
-            f"The Spack environment {cyan(active_environment().name)} "
-            f"must {bold('not')} be active"
+            f"The Spack environment {cyan(active_environment().name)} must {bold('not')} be active"
         )
 
     # In this case, the active environment must be the same as the development
