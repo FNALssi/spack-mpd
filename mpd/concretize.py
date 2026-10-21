@@ -881,11 +881,18 @@ def _cmake_workaround_for_python_package(
     return ev.Environment(local_env_dir)
 
 
-def _add_compiler_env_vars(local_env_dir, compiler_symlinks_dir):
+def _add_compiler_env_vars(local_env_dir, compiler_symlinks_dir, compiler_paths):
     env_yaml_path = Path(local_env_dir) / "spack.yaml"
     with open(env_yaml_path, "r") as f:
         env_config = syaml.load(f)
-    env_config["spack"]["env_vars"] = dict(prepend_path=dict(PATH=str(compiler_symlinks_dir)))
+
+    env_vars = env_config["spack"].setdefault("env_vars", {})
+    env_vars.setdefault("prepend_path", {})["PATH"] = str(compiler_symlinks_dir)
+    set_vars = env_vars.setdefault("set", {})
+    for language, variable in (("c", "CC"), ("cxx", "CXX")):
+        if language in compiler_paths:
+            set_vars[variable] = str(compiler_symlinks_dir / Path(compiler_paths[language]).name)
+
     with open(env_yaml_path, "w") as f:
         syaml.dump(env_config, stream=f, default_flow_style=False)
 
@@ -981,7 +988,9 @@ def handle_installation(project_config, env, packages, yes_to_all, compiler_syml
 
     print()
     if result_code == 0:
-        _add_compiler_env_vars(local_env_dir, compiler_symlinks_dir)
+        _add_compiler_env_vars(
+            local_env_dir, compiler_symlinks_dir, project_config["compiler_paths"]
+        )
         _cmake_workaround_for_python_package(
             development_env, local_env_dir, "py-torch", "prepend_path", "CMAKE_PREFIX_PATH"
         )

@@ -683,6 +683,54 @@ def test_enable_dependency_root_reuse_preserves_sources(tmp_path):
     assert config["spack"]["concretizer"]["reuse"] == {"roots": True, "from": reuse_sources}
 
 
+def test_add_compiler_env_vars_sets_selected_compilers_and_preserves_settings(tmp_path):
+    env_yaml = tmp_path / "spack.yaml"
+    compiler_symlinks_dir = tmp_path / "compilers"
+    with open(env_yaml, "w") as f:
+        syaml.dump(
+            {
+                "spack": {
+                    "env_vars": {
+                        "prepend_path": {"PYTHONPATH": "/existing/python"},
+                        "set": {"CUSTOM_SETTING": "existing"},
+                    }
+                }
+            },
+            stream=f,
+            default_flow_style=False,
+        )
+
+    concretize._add_compiler_env_vars(
+        tmp_path, compiler_symlinks_dir, {"c": "/usr/bin/clang", "cxx": "/usr/bin/clang++"}
+    )
+
+    with open(env_yaml, "r") as f:
+        config = syaml.load(f)
+    env_vars = config["spack"]["env_vars"]
+    assert env_vars["prepend_path"] == {
+        "PYTHONPATH": "/existing/python",
+        "PATH": str(compiler_symlinks_dir),
+    }
+    assert env_vars["set"] == {
+        "CUSTOM_SETTING": "existing",
+        "CC": str(compiler_symlinks_dir / "clang"),
+        "CXX": str(compiler_symlinks_dir / "clang++"),
+    }
+
+
+def test_add_compiler_env_vars_only_sets_available_language(tmp_path):
+    env_yaml = tmp_path / "spack.yaml"
+    with open(env_yaml, "w") as f:
+        syaml.dump({"spack": {}}, stream=f, default_flow_style=False)
+
+    compiler_symlinks_dir = tmp_path / "compilers"
+    concretize._add_compiler_env_vars(tmp_path, compiler_symlinks_dir, {"cxx": "/usr/bin/clang++"})
+
+    with open(env_yaml, "r") as f:
+        config = syaml.load(f)
+    assert config["spack"]["env_vars"]["set"] == {"CXX": str(compiler_symlinks_dir / "clang++")}
+
+
 def test_refresh_accepts_env_var_prepend(with_mpd_init, tmp_path):
     with new_project(name="refresh-env-arg", cwd=tmp_path):
         out = mpd("refresh", "--env-var-prepend", "MY_ENVIRONMENT_VARIABLE=my_string")
