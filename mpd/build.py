@@ -190,7 +190,11 @@ def process(args):
     activate_development_environment(config["local"])
 
     build_area = config["build"]
-    if not (Path(build_area) / "CMakeCache.txt").exists():
+    if (
+        args.cmake_defines
+        or args.configure_only
+        or not (Path(build_area) / "CMakeCache.txt").exists()
+    ):
         configure(config, args.cmake_defines)
 
     if not args.configure_only:

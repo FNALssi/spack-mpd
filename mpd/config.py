@@ -606,10 +606,12 @@ def parse_general_variants(variants):
     variant_map = general_variant_map
 
     for token in tokens_from_str:
-        if token.kind == SpecTokens.DEPENDENCY:
+        if token.kind == SpecTokens.DEPENDENCY or (
+            token.kind == SpecTokens.START_EDGE_PROPERTIES and token.value.startswith("^")
+        ):
             # ^ character found in variants - this is no longer supported for creating dependencies
             tty.die(
-                "Using '^' in variants to specify dependencies is no longer supported.\\n"
+                "Using '^' in variants to specify dependencies is not supported.\\n"
                 "Please use the --dependency flag instead, e.g.:\\n"
                 "  spack mpd refresh --dependency 'package ^dep@version'\\n"
                 "  spack mpd new-project --dependency 'package ^dep@version'"

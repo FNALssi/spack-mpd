@@ -796,10 +796,13 @@ def test_parse_general_variants_preserves_propagated_variants():
     assert virtuals == {}
 
 
-def test_parse_general_variants_rejects_dependency_syntax(capsys):
+@pytest.mark.parametrize("variants", [["^mpich"], ["^[virtuals=mpi]", "mpich"]])
+def test_parse_general_variants_rejects_dependency_syntax(capsys, variants):
     with pytest.raises(SystemExit):
-        config.parse_general_variants(["^[virtuals=mpi]", "mpich"])
-    assert "Please use the --dependency flag instead" in capsys.readouterr().err
+        config.parse_general_variants(variants)
+    error = capsys.readouterr().err
+    assert "Using '^' in variants to specify dependencies is not supported." in error
+    assert "Please use the --dependency flag instead" in error
 
 
 def test_categorize_constraints_parses_dependency_name_with_space_separated_constraints():

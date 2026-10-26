@@ -1,5 +1,7 @@
 import types
 
+import pytest
+
 from spack.extensions.mpd import build
 
 
@@ -47,3 +49,39 @@ def test_build_includes_targets_before_generator_options(monkeypatch):
         "-j8",
         "VERBOSE=1",
     ]
+
+
+@pytest.mark.parametrize("has_cache", [False, True])
+@pytest.mark.parametrize("defines", [None, ["CELERITAS_BUILD_TESTS:BOOL=ON"]])
+@pytest.mark.parametrize("configure_only", [False, True])
+def test_process_configures_when_requested(
+    monkeypatch, tmp_path, has_cache, defines, configure_only
+):
+    cfg = {"build": str(tmp_path), "local": "/local"}
+    if has_cache:
+        (tmp_path / "CMakeCache.txt").touch()
+    calls = []
+    monkeypatch.setattr(build, "preconditions", lambda *args: None)
+    monkeypatch.setattr(build, "require_safe_project_mutation", lambda: None)
+    monkeypatch.setattr(build, "selected_project_config", lambda: cfg)
+    monkeypatch.setattr(build, "activate_development_environment", lambda _: None)
+    monkeypatch.setattr(build, "configure", lambda config, values: calls.append((config, values)))
+    monkeypatch.setattr(build, "build_targets_from_packages", lambda *args: [])
+    builds = []
+    monkeypatch.setattr(
+        build,
+        "build",
+        lambda *args: builds.append(args) or types.SimpleNamespace(returncode=0),
+    )
+    build.process(
+        types.SimpleNamespace(
+            clean=False,
+            cmake_defines=defines,
+            configure_only=configure_only,
+            packages=None,
+            parallel=None,
+            generator_options=[],
+        )
+    )
+    assert calls == ([(cfg, defines)] if defines or configure_only or not has_cache else [])
+    assert len(builds) == (0 if configure_only else 1)

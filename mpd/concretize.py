@@ -81,47 +81,21 @@ def cmake_package_variables(name, cmake_args):
     if not cmake_args:
         return ""
 
-    def begin_set_macro(name):
-        name_with_underscores = name.replace("-", "_")
-        return f"macro(set_{name_with_underscores}_variables)\n"
-
-    def begin_unset_macro(name):
-        name_with_underscores = name.replace("-", "_")
-        return f"macro(unset_{name_with_underscores}_variables)\n"
-
-    def end():
-        return "endmacro()\n"
-
-    set_contents = ""
-    unset_contents = ""
+    name_with_underscores = name.replace("-", "_").lower()
+    contents = f"macro(set_{name_with_underscores}_variables)\n"
     for arg in cmake_args:
         match = CMAKE_CACHE_VARIABLE_PATTERN.match(arg)
         if match:
-            variable, vartype, value = match.groups()
-            set_contents += f"""  # Set {variable}
-  if(DEFINED {variable})
-    set(OLD_{variable} "${{{variable}}}")
-  endif()
-  set({variable} "{value}" CACHE {vartype} "" FORCE)
-"""
-            unset_contents += f"""  # Restore/unset {variable}
-  if(DEFINED OLD_{variable})
-    set({variable} "${{OLD_{variable}}}" CACHE {vartype} "" FORCE)
-    unset(OLD_{variable})
+            variable, _, value = match.groups()
+            # Preserve list separators in values while escaping CMake interpolation.
+            value = cmake_string(value).replace("\\;", ";")
+            contents += f"""  if(DEFINED _MPD_CACHE_{variable})
+    set({variable} "${{_MPD_CACHE_{variable}}}")
   else()
-    unset({variable} CACHE)
+    set({variable} "{value}")
   endif()
 """
-    return (
-        begin_set_macro(name)
-        + set_contents
-        + end()
-        + "\n"
-        + begin_unset_macro(name)
-        + unset_contents
-        + end()
-        + "\n"
-    )
+    return contents + "endmacro()\n\n"
 
 
 def cmake_string(value):
@@ -144,12 +118,37 @@ def cmake_develop(project_config, package_cmake_args):
     output_path.mkdir(parents=True, exist_ok=True)
     file_dir = Path(__file__).resolve().parent
     with open(output_path / "develop.cmake", "w") as out:
+        out.write("# Snapshot incoming cache values before any developed package is configured.\n")
+        variables = dict.fromkeys(
+            match.group(1)
+            for args in package_cmake_args.values()
+            for arg in args
+            if (match := CMAKE_CACHE_VARIABLE_PATTERN.match(arg))
+        )
+        for variable in variables:
+            out.write(
+                f"""if(DEFINED CACHE{{{variable}}})
+  set(_MPD_CACHE_{variable} "$CACHE{{{variable}}}")
+else()
+  unset(_MPD_CACHE_{variable})
+endif()
+"""
+            )
+        out.write("\n")
         for name, args in package_cmake_args.items():
-            out.write(f"# {name} variables\n" + cmake_package_variables(name, args))
+            source_name = project_config["srcs"].get(name, name)
+            out.write(f"# {name} variables\n" + cmake_package_variables(source_name, args))
         out.write(
             f"""set(CWD "{cmake_string(file_dir)}")
 set(MPD_SOURCE_DIR "{cmake_string(project_config['source'])}")
-macro(develop pkg)
+function(develop pkg)
+  # CMP0077: option() honors existing normal variables.
+  cmake_policy(SET CMP0077 NEW)
+  # CMP0126: set(... CACHE ...) preserves existing normal-variable bindings.
+  cmake_policy(SET CMP0126 NEW)
+  # Keep these behaviors when a subproject declares an older CMake minimum version.
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
   install(CODE "execute_process(COMMAND spack python ensure-install-directory.py\\
                                         {project_name} ${{${{pkg}}_HASH}}\\
                                 WORKING_DIRECTORY ${{CWD}})")
@@ -160,13 +159,10 @@ macro(develop pkg)
     cmake_language(CALL "set_${{pkg_with_underscores}}_variables")
   endif()
   add_subdirectory("${{MPD_SOURCE_DIR}}/${{pkg}}" "${{CMAKE_BINARY_DIR}}/${{pkg}}")
-  if (COMMAND unset_${{pkg_with_underscores}}_variables)
-    cmake_language(CALL "unset_${{pkg_with_underscores}}_variables")
-  endif()
   install(CODE "execute_process(COMMAND spack python add-to-database.py\\
                                         {project_name} ${{${{pkg}}_HASH}}\\
                                 WORKING_DIRECTORY ${{CWD}})")
-endmacro()
+endfunction()
 """
         )
 
