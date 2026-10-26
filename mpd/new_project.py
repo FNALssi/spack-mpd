@@ -3,8 +3,8 @@ from pathlib import Path
 import spack.environment as ev
 
 from . import config
-from .config import print_config_info, project_config_from_args, select, update
 from .concretize import concretize_project
+from .config import print_config_info, project_config_from_args, select, update
 from .preconditions import State, preconditions
 from .spack_compat import tty
 from .util import bold, gray, remove_view
@@ -33,7 +33,10 @@ def setup_subparser(subparsers):
         help="directory containing repositories to develop\n(default: <top-level directory>/srcs)",
     )
     new_project.add_argument(
-        "-f", "--force", action="store_true", help="replace existing project with same name and paths"
+        "-f",
+        "--force",
+        action="store_true",
+        help="replace existing project with same name and paths",
     )
     new_project.add_argument(
         "-E", "--env", help="environment (name or absolute path) from which to create project"

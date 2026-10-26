@@ -36,10 +36,7 @@ def test_path_relationship_includes_equality_and_both_containment_directions(tmp
 
 
 def test_disjoint_projects_have_no_conflicts(tmp_path):
-    projects = {
-        "debug": project(tmp_path / "debug"),
-        "release": project(tmp_path / "release"),
-    }
+    projects = {"debug": project(tmp_path / "debug"), "release": project(tmp_path / "release")}
 
     assert config.layout_conflicts(projects) == ()
 
@@ -90,13 +87,12 @@ def test_protected_and_source_overlap_is_rejected(tmp_path):
 @pytest.mark.parametrize("second_role", config.PROTECTED_ROLES)
 @pytest.mark.parametrize("reverse", [False, True])
 def test_all_protected_role_overlaps_are_rejected(tmp_path, first_role, second_role, reverse):
-    projects = {
-        "alpha": project(tmp_path / "alpha"),
-        "beta": project(tmp_path / "beta"),
-    }
+    projects = {"alpha": project(tmp_path / "alpha"), "beta": project(tmp_path / "beta")}
     if first_role == "metadata":
         first_path = tmp_path / "overlap" / ".mpd"
-        second_path = first_path / "nested" / (".mpd" if second_role == "metadata" else second_role)
+        second_path = (
+            first_path / "nested" / (".mpd" if second_role == "metadata" else second_role)
+        )
     elif second_role == "metadata":
         second_path = tmp_path / "overlap" / ".mpd"
         first_path = second_path / "nested" / first_role
@@ -127,16 +123,15 @@ def test_all_protected_role_overlaps_are_rejected(tmp_path, first_role, second_r
 @pytest.mark.parametrize("protected_role", config.PROTECTED_ROLES)
 @pytest.mark.parametrize("reverse", [False, True])
 def test_all_protected_source_overlaps_are_rejected(tmp_path, protected_role, reverse):
-    projects = {
-        "alpha": project(tmp_path / "alpha"),
-        "beta": project(tmp_path / "beta"),
-    }
-    protected_path = tmp_path / "overlap" / (".mpd" if protected_role == "metadata" else protected_role)
+    projects = {"alpha": project(tmp_path / "alpha"), "beta": project(tmp_path / "beta")}
+    protected_path = (
+        tmp_path / "overlap" / (".mpd" if protected_role == "metadata" else protected_role)
+    )
     source_path = protected_path / "nested"
     if reverse:
         source_path = tmp_path / "overlap"
-        protected_path = source_path / "nested" / (
-            ".mpd" if protected_role == "metadata" else protected_role
+        protected_path = (
+            source_path / "nested" / (".mpd" if protected_role == "metadata" else protected_role)
         )
     if protected_role == "metadata":
         projects["alpha"]["top"] = str(protected_path.parent)
@@ -147,8 +142,7 @@ def test_all_protected_source_overlaps_are_rejected(tmp_path, protected_role, re
     conflicts = config.layout_conflicts(projects)
 
     assert any(
-        {item.first_role, item.second_role} == {protected_role, "source"}
-        for item in conflicts
+        {item.first_role, item.second_role} == {protected_role, "source"} for item in conflicts
     )
 
 

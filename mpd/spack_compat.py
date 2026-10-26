@@ -2,6 +2,8 @@ import spack.config
 import spack.environment as ev
 import spack.store
 
+__all__ = ["fs"]
+
 try:
     from spack.spec_parser import SpecParser, SpecTokens
 except ImportError:

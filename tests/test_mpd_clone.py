@@ -123,9 +123,7 @@ def test_clone_repos_reports_https_fallback(monkeypatch, tmp_path, capsys):
 
 
 def test_shared_source_warning_names_sorted_peers(monkeypatch, capsys):
-    projects = {
-        name: {"name": name, "source": "/shared"} for name in ("current", "zeta", "alpha")
-    }
+    projects = {name: {"name": name, "source": "/shared"} for name in ("current", "zeta", "alpha")}
     monkeypatch.setattr(config, "mpd_config", lambda: {"projects": projects})
 
     clone.warn_if_source_is_shared(projects["current"])

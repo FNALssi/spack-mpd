@@ -78,10 +78,15 @@ def list_projects():
         indicator, color_code, warning = format_fields(key, selected)
         source = canonical_sources[key]
         peers = [peer for peer in groups.get(source, ()) if peer != key]
-        notes = [note for note in (warning, f"Shared source with: {', '.join(peers)}" if peers else "") if note]
+        notes = [
+            note
+            for note in (warning, f"Shared source with: {', '.join(peers)}" if peers else "")
+            if note
+        ]
         msg += maybe_with_color(
             color_code,
-            f"\n {indicator} {key:<{name_width}}    {source:<{location_width}}    {'; '.join(notes)}",
+            f"\n {indicator} {key:<{name_width}}    {source:<{location_width}}    "
+            f"{'; '.join(notes)}",
         )
     msg += f"\n\nType {cyan('spack mpd info <project name>')} for more details about a project.\n"
     print()

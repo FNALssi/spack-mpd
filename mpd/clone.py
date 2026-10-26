@@ -13,8 +13,8 @@ import spack.util.git
 import spack.util.spack_yaml as syaml
 from spack.util import executable
 
-from . import init as mpd_init
 from . import config as mpd_config
+from . import init as mpd_init
 from .config import selected_project_config
 from .preconditions import State, preconditions, require_safe_project_mutation
 from .spack_compat import fs, tty
@@ -34,6 +34,8 @@ def warn_if_source_is_shared(project_config):
         f"Source directory {project_config['source']} is shared with MPD project(s): "
         f"{', '.join(peers)}. Those projects may need to be refreshed after cloning."
     )
+
+
 # Stolen from https://stackoverflow.com/a/14693789/3585575
 ansi_escape = re.compile(
     r"""

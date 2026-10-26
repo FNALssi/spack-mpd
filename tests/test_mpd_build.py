@@ -69,9 +69,7 @@ def test_process_configures_when_requested(
     monkeypatch.setattr(build, "build_targets_from_packages", lambda *args: [])
     builds = []
     monkeypatch.setattr(
-        build,
-        "build",
-        lambda *args: builds.append(args) or types.SimpleNamespace(returncode=0),
+        build, "build", lambda *args: builds.append(args) or types.SimpleNamespace(returncode=0)
     )
     build.process(
         types.SimpleNamespace(

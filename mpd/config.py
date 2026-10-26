@@ -35,7 +35,6 @@ from . import init
 from .spack_compat import SpecParser, SpecTokens, active_environment, tty
 from .util import cyan, gray, green, magenta, spack_cmd_line, yellow
 
-
 PATH_ROLES = ("top", "source", "build", "local", "metadata")
 PROTECTED_ROLES = ("build", "local", "metadata")
 
@@ -90,13 +89,7 @@ def _conflict(project_a, role_a, path_a, project_b, role_b, path_b):
     # Already checked in layout_conflicts that the paths are related, so this should never be None
     assert relationship is not None
     return PathConflict(
-        project_a,
-        role_a,
-        str(path_a),
-        project_b,
-        role_b,
-        str(path_b),
-        relationship,
+        project_a, role_a, str(path_a), project_b, role_b, str(path_b), relationship
     )
 
 
@@ -109,14 +102,7 @@ def layout_conflicts(projects):
 
         if path_relationship(first["top"], second["top"]):
             conflicts.add(
-                _conflict(
-                    first_name,
-                    "top",
-                    first["top"],
-                    second_name,
-                    "top",
-                    second["top"],
-                )
+                _conflict(first_name, "top", first["top"], second_name, "top", second["top"])
             )
 
         for first_role, second_role in product(PROTECTED_ROLES, repeat=2):
@@ -160,12 +146,7 @@ def layout_conflicts(projects):
         if source_relationship and source_relationship != "equal":
             conflicts.add(
                 _conflict(
-                    first_name,
-                    "source",
-                    first["source"],
-                    second_name,
-                    "source",
-                    second["source"],
+                    first_name, "source", first["source"], second_name, "source", second["source"]
                 )
             )
 
@@ -177,12 +158,7 @@ def layout_conflicts(projects):
             for source_owner in owners:
                 conflicts.add(
                     _conflict(
-                        source_owner,
-                        "source",
-                        source_path,
-                        top_owner,
-                        "top",
-                        top_paths["top"],
+                        source_owner, "source", source_path, top_owner, "top", top_paths["top"]
                     )
                 )
 
@@ -201,7 +177,11 @@ def layout_conflicts(projects):
 
 
 def invalid_projects(conflicts):
-    return {name for conflict in conflicts for name in (conflict.first_project, conflict.second_project)}
+    return {
+        name
+        for conflict in conflicts
+        for name in (conflict.first_project, conflict.second_project)
+    }
 
 
 def shared_source_groups(projects):
@@ -217,7 +197,9 @@ def shared_source_peers(project_name, projects=None):
     if project_name not in projects:
         return ()
     source = str(canonical_path(projects[project_name]["source"]))
-    return tuple(name for name in shared_source_groups(projects).get(source, ()) if name != project_name)
+    return tuple(
+        name for name in shared_source_groups(projects).get(source, ()) if name != project_name
+    )
 
 
 def format_conflicts(conflicts):
@@ -609,7 +591,6 @@ def parse_general_variants(variants):
         if token.kind == SpecTokens.DEPENDENCY or (
             token.kind == SpecTokens.START_EDGE_PROPERTIES and token.value.startswith("^")
         ):
-            # ^ character found in variants - this is no longer supported for creating dependencies
             tty.die(
                 "Using '^' in variants to specify dependencies is not supported.\\n"
                 "Please use the --dependency flag instead, e.g.:\\n"

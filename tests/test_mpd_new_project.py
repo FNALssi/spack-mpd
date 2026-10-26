@@ -192,12 +192,7 @@ def test_new_project_rejects_collision_before_creating_directories(
 
     command = SpackCommand("mpd")
     output = command(
-        "new-project",
-        "--name",
-        "candidate",
-        "--top",
-        str(candidate_top),
-        fail_on_error=False,
+        "new-project", "--name", "candidate", "--top", str(candidate_top), fail_on_error=False
     )
 
     assert command.returncode == 1
@@ -739,8 +734,7 @@ def test_handle_installation_reports_exception_and_deactivates(monkeypatch, caps
             raise RuntimeError(f"test {stage} failure")
 
     environment = SimpleNamespace(
-        install_all=lambda: run_stage("install"),
-        write=lambda: run_stage("write"),
+        install_all=lambda: run_stage("install"), write=lambda: run_stage("write")
     )
     monkeypatch.setattr(concretize, "absent_dependencies", lambda *args: [])
     monkeypatch.setattr(concretize.ev, "Environment", lambda path: environment)

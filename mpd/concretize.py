@@ -572,9 +572,7 @@ def setup_compiler_symlinks(project_config):
     return compiler_symlinks_dir
 
 
-def create_initial_environment(
-    project_config, packages, package_requirements, from_items
-):
+def create_initial_environment(project_config, packages, package_requirements, from_items):
     """Create and concretize the initial Spack environment.
 
     Returns:
@@ -1015,9 +1013,7 @@ def concretize_project(project_config, yes_to_all):
     compiler_symlinks_dir = setup_compiler_symlinks(project_config)
 
     # Create and concretize initial environment
-    env = create_initial_environment(
-        project_config, packages, package_requirements, from_items
-    )
+    env = create_initial_environment(project_config, packages, package_requirements, from_items)
 
     if project_config.get("require_reuse"):
         verify_required_reuse(env, packages, project_config["ignored"], project_config["env"])

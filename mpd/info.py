@@ -75,7 +75,7 @@ def project_details(project_names, raw):
         return
 
     projects = cfg.get("projects")
-    raw_projects = ((config.mpd_config(raw=True) or {}).get("projects") or {})
+    raw_projects = (config.mpd_config(raw=True) or {}).get("projects") or {}
     if not projects:
         _no_known_projects()
         return
