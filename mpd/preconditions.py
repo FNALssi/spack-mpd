@@ -149,10 +149,10 @@ def preconditions(*conditions):
     selected_precondition = check_selected(conditions)
     if selected_precondition:
         errors.append(selected_precondition)
-
-    packages_precondition = check_packages(conditions)
-    if packages_precondition:
-        errors.append(packages_precondition)
+    else:
+        packages_precondition = check_packages(conditions)
+        if packages_precondition:
+            errors.append(packages_precondition)
 
     active_precondition = check_active(conditions)
     if active_precondition:
