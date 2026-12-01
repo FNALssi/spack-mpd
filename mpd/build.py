@@ -61,6 +61,7 @@ def _generator_value(project_config):
 def configure_cmake_project(project_config, cmake_defines=None):
     configure_list = [
         "cmake",
+        "-Wno-dev",
         "--preset",
         "default",
         project_config["source"],
