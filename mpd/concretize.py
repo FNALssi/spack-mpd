@@ -138,13 +138,21 @@ endif()
         out.write("\n")
         for name, args in package_cmake_args.items():
             source_name = project_config["srcs"].get(name, name)
-            out.write(f"# {name} variables\n" + cmake_package_variables(source_name, args))
+            out.write(
+                f"# {name} variables\n"
+                + (cmake_package_variables(source_name, args) or "# (none)\n\n")
+            )
+        out.write("# RPATH prefixes for installation\n")
         for name, prefixes in install_prefixes.items():
             source_name = project_config["srcs"].get(name, name)
             out.write(f'set("{cmake_string(source_name)}_INSTALL_RPATH_PREFIXES"\n')
             for prefix in prefixes:
                 out.write(f'  "{cmake_string(prefix)}"\n')
             out.write(")\n")
+        out.write("set(_MPD_DEVELOPED_PREFIXES\n")
+        for _, _, prefix in dependencies:
+            out.write(f'  "{cmake_string(prefix)}"\n')
+        out.write(")\n")
         for name, dag_hash, prefix in dependencies:
             source_name = project_config["srcs"].get(name, name)
             for suffix, value in (("HASH", dag_hash), ("INSTALL_PREFIX", prefix)):
@@ -176,15 +184,44 @@ function(develop pkg)
   set(CMAKE_INSTALL_RPATH "")
   set(CMAKE_INSTALL_RPATH_USE_LINK_PATH OFF)
   foreach(prefix IN LISTS ${{pkg}}_INSTALL_RPATH_PREFIXES)
-    # Developed packages may not have installation directories yet.
-    list(APPEND CMAKE_INSTALL_RPATH "${{prefix}}/lib" "${{prefix}}/lib64")
-    file(GLOB_RECURSE library_dirs LIST_DIRECTORIES true "${{prefix}}/*")
-    foreach(directory IN LISTS library_dirs)
-      get_filename_component(directory_name "${{directory}}" NAME)
-      if(IS_DIRECTORY "${{directory}}" AND directory_name MATCHES "^lib(64)?$")
-        list(APPEND CMAKE_INSTALL_RPATH "${{directory}}")
+    if(prefix IN_LIST _MPD_DEVELOPED_PREFIXES)
+      # Reserve conventional destinations for developed libraries not yet installed.
+      list(APPEND CMAKE_INSTALL_RPATH "${{prefix}}/lib" "${{prefix}}/lib64")
+    endif()
+    set(library_dirs "")
+    set(pending_dirs "${{prefix}}")
+    while(pending_dirs)
+      list(POP_FRONT pending_dirs directory)
+      if(NOT IS_DIRECTORY "${{directory}}")
+        continue()
       endif()
-    endforeach()
+      file(GLOB library_files LIST_DIRECTORIES false
+           "${{directory}}/*.so" "${{directory}}/*.so.*"
+           "${{directory}}/*.dylib" "${{directory}}/*.bundle")
+      foreach(library IN LISTS library_files)
+        get_filename_component(library_name "${{library}}" NAME)
+        if(EXISTS "${{library}}" AND NOT IS_DIRECTORY "${{library}}"
+           AND library_name MATCHES "[.](so([.][0-9]+)*|dylib|bundle)$")
+          # Keep prefix-relative paths, including valid library-file symlinks.
+          list(APPEND library_dirs "${{directory}}")
+          break()
+        endif()
+      endforeach()
+      # Inspect visible directory aliases directly, but never descend through them.
+      # The selected prefix itself may be an alias; retain that spelling throughout.
+      if(IS_SYMLINK "${{directory}}" AND NOT directory STREQUAL prefix)
+        continue()
+      endif()
+      # Enumerate one directory at a time rather than globbing every installed file.
+      file(GLOB children LIST_DIRECTORIES true "${{directory}}/*")
+      foreach(child IN LISTS children)
+        if(IS_DIRECTORY "${{child}}")
+          list(APPEND pending_dirs "${{child}}")
+        endif()
+      endforeach()
+    endwhile()
+    list(SORT library_dirs)
+    list(APPEND CMAKE_INSTALL_RPATH ${{library_dirs}})
   endforeach()
   list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
   # Reserve load-command space for installation, and keep view-based build discovery.

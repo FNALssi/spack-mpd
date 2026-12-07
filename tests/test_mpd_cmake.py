@@ -1,6 +1,9 @@
 import json
+import os
+import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,6 +54,24 @@ def test_cmake_files_are_written_to_metadata(monkeypatch, tmp_path):
     assert not (Path(cfg["source"]) / "CMakeLists.txt").exists()
     develop = (metadata / "develop.cmake").read_text()
     assert 'add_subdirectory("${MPD_SOURCE_DIR}/${pkg}" "${CMAKE_BINARY_DIR}/${pkg}")' in develop
+
+
+@pytest.mark.parametrize("args", [[], ["-DOPTION:BOOL=ON"]])
+def test_develop_metadata_section_headers(tmp_path, args):
+    cfg = project(tmp_path)
+    concretize.cmake_develop(
+        cfg, {"package": args, "empty-package": []},
+        {"package": ["/install/prefix"]}, [],
+    )
+    develop = (Path(cfg["top"]) / ".mpd" / "develop.cmake").read_text()
+    assert "# empty-package variables\n# (none)\n\n" in develop
+    assert (
+        '# RPATH prefixes for installation\nset("package_INSTALL_RPATH_PREFIXES"\n'
+    ) in develop
+    if args:
+        assert "# package variables\nmacro(set_package_variables)\n" in develop
+    else:
+        assert "# package variables\n# (none)\n\n" in develop
 
 
 def test_package_presets_use_checkout_directory_name(monkeypatch, tmp_path):
@@ -146,25 +167,138 @@ def test_installation_prefixes_follow_runtime_dependencies(monkeypatch):
     }
 
 
+def test_shared_library_directory_discovery(tmp_path):
+    cmake = shutil.which("cmake")
+    if not cmake:
+        pytest.skip("CMake is required to test shared-library directory discovery")
+    cfg = project(tmp_path)
+    store = tmp_path / "store"
+    developed = store / "developed"
+    developed_dependency = store / "developed-dependency"
+    headers = store / "headers"
+    static = store / "static"
+    missing = store / "missing"
+    installed = store / "installed"
+    alias_prefix = store / "alias-prefix"
+    late = store / "late"
+    prefixes = [
+        developed, headers, static, missing, installed, alias_prefix,
+        developed_dependency, late, installed,
+    ]
+    source = Path(cfg["source"]) / "package"
+    source.mkdir()
+    (source / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.24)
+project(package LANGUAGES NONE)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rpath.txt" "${CMAKE_INSTALL_RPATH}")
+"""
+    )
+    concretize.cmake_develop(
+        cfg, {}, {"package": [str(prefix) for prefix in prefixes]},
+        [("package", "hash", str(developed)),
+         ("other-package", "other-hash", str(developed_dependency))],
+    )
+    concretize.cmake_lists(cfg, [("package", "hash", str(developed))], False)
+    for path in [headers / "include" / "only.h", static / "lib" / "libonly.a",
+                 static / "lib64" / "tool.py", static / "share" / "data.txt"]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    shared_dirs = [
+        installed / "lib",
+        installed / "lib" / "aarch64-linux-gnu",
+        installed / "lib" / "intel64",
+        installed / "lib" / "x86_64-linux-gnu",
+        installed / "oneapi" / "tbb" / "lib",
+        installed / "plugins",
+    ]
+    for directory, filename in zip(shared_dirs, [
+        "libplain.so", "libversion.so.1.2", "libcustom.dylib",
+        "libmultiarch.so.2", "libnested.so.12", "module.bundle",
+    ]):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / filename).touch()
+    # Valid file aliases count; broken aliases and lookalike suffixes do not.
+    file_alias = installed / "file-alias"
+    file_alias.mkdir()
+    (file_alias / "libalias.so").symlink_to(shared_dirs[0] / "libplain.so")
+    rejected = installed / "not-libraries"
+    rejected.mkdir()
+    (rejected / "libbroken.so").symlink_to(rejected / "absent")
+    (rejected / "libscript.so.py").touch()
+    (rejected / "libbackup.so.1.bak").touch()
+    # A visible directory symlink is inspected directly, retaining its alias path.
+    external = tmp_path / "external"
+    (external / "nested").mkdir(parents=True)
+    (external / "libvisible.so.3").touch()
+    (external / "nested" / "libhidden.so").touch()
+    directory_alias = installed / "directory-alias"
+    directory_alias.symlink_to(external, target_is_directory=True)
+    (installed / "cycle").symlink_to(installed, target_is_directory=True)
+    alias_prefix.symlink_to(external, target_is_directory=True)
+    # Metadata must not require dependencies to exist when it is generated.
+    (late / "lib64").mkdir(parents=True)
+    (late / "lib64" / "liblate.so.5").touch()
+    command = [cmake, "-S", str(Path(cfg["top"]) / ".mpd"), "-B", cfg["build"]]
+    expected = [
+        str(developed / "lib"), str(developed / "lib64"),
+        *sorted(str(path) for path in [directory_alias, file_alias, *shared_dirs]),
+        str(alias_prefix), str(alias_prefix / "nested"),
+        str(developed_dependency / "lib"), str(developed_dependency / "lib64"),
+        str(late / "lib64"),
+    ]
+    for _ in range(2):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        rpath = (Path(cfg["build"]) / "package" / "rpath.txt").read_text().split(";")
+        assert rpath == expected
+
+
 def test_install_rpaths_use_package_installations(tmp_path):
     cmake = shutil.which("cmake")
     if not cmake or not shutil.which("cc"):
         pytest.skip("CMake and a C compiler are required to test target RPATH configuration")
+    if sys.platform not in ("darwin", "linux"):
+        pytest.skip("Runtime RPATH verification requires Mach-O or ELF")
+    inspector = shutil.which("otool" if sys.platform == "darwin" else "readelf")
+    if not inspector:
+        pytest.skip("otool or readelf is required to inspect installed RPATHs")
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
     cfg = project(tmp_path)
     cfg["srcs"] = {"first": "first-checkout", "second": "second"}
     first_prefix = tmp_path / "store" / "first"
     second_prefix = tmp_path / "store" / "second"
     dependency_prefix = tmp_path / "store" / "dependency"
-    view = tmp_path / "view"
+    view = tmp_path / ".spack-env" / "view"
     (view / "lib").mkdir(parents=True)
     for name in cfg["srcs"].values():
         source = Path(cfg["source"]) / name
         source.mkdir()
-        (source / "library.c").write_text("int example(void) { return 0; }\n")
+        if name == "second":
+            library = "int second(void) { return 20; }\n"
+            extra = ""
+        else:
+            library = (
+                "int second(void); int dependency(void);\n"
+                "int example(void) { return second() + dependency(); }\n"
+            )
+            (source / "main.c").write_text(
+                "int example(void); int main(void) { return example() != 42; }\n"
+            )
+            extra = f"""
+add_library(dependency SHARED IMPORTED)
+set_target_properties(dependency PROPERTIES
+  IMPORTED_LOCATION "{view / 'lib' / ('libdependency' + suffix)}")
+target_link_libraries(first-checkout PRIVATE second dependency)
+add_executable(example main.c)
+target_link_libraries(example PRIVATE first-checkout)
+install(TARGETS example RUNTIME DESTINATION bin)
+"""
+        (source / "library.c").write_text(library)
         (source / "CMakeLists.txt").write_text(
             """cmake_minimum_required(VERSION 3.24)
 project(PACKAGE_NAME LANGUAGES C)
 add_library(${PROJECT_NAME} SHARED library.c)
+EXTRA_TARGETS
 install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION lib)
 get_target_property(rpath ${PROJECT_NAME} INSTALL_RPATH)
 get_target_property(augmentation ${PROJECT_NAME} INSTALL_RPATH_USE_LINK_PATH)
@@ -172,12 +306,12 @@ get_target_property(build_rpath ${PROJECT_NAME} BUILD_RPATH)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rpath.txt"
      "${rpath}|${augmentation}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-rpath.txt" "${build_rpath}")
-""".replace("PACKAGE_NAME", name)
+""".replace("PACKAGE_NAME", name).replace("EXTRA_TARGETS", extra)
         )
     concretize.make_cmake_files(
         cfg,
         {},
-        [("first", "first-hash", str(first_prefix)), ("second", "second-hash", str(second_prefix))],
+        [("second", "second-hash", str(second_prefix)), ("first", "first-hash", str(first_prefix))],
         cetmodules4=False,
         view_path=view,
         install_prefixes={
@@ -196,8 +330,26 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-rpath.txt" "${build_rpath}")
     ) in develop
     nested = dependency_prefix / "oneapi" / "tbb" / "lib"
     nested.mkdir(parents=True)
-    (nested / "libdependency.so").write_text("")
-    (view / "lib" / "libdependency.so").symlink_to(nested / "libdependency.so")
+    dependency_source = tmp_path / "dependency-source"
+    dependency_source.mkdir()
+    (dependency_source / "library.c").write_text("int dependency(void) { return 22; }\n")
+    (dependency_source / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.24)
+project(dependency LANGUAGES C)
+add_library(dependency SHARED library.c)
+install(TARGETS dependency LIBRARY DESTINATION oneapi/tbb/lib)
+"""
+    )
+    dependency_build = tmp_path / "dependency-build"
+    for command in [
+        [cmake, "-S", str(dependency_source), "-B", str(dependency_build),
+         f"-DCMAKE_INSTALL_PREFIX={dependency_prefix}"],
+        [cmake, "--build", str(dependency_build)],
+        [cmake, "--install", str(dependency_build)],
+    ]:
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+    (view / "lib" / ("libdependency" + suffix)).symlink_to(nested / ("libdependency" + suffix))
     metadata = Path(cfg["top"]) / ".mpd"
     presets = json.loads((metadata / "CMakePresets.json").read_text())
     cache = presets["configurePresets"][0]["cacheVariables"]
@@ -218,9 +370,17 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-rpath.txt" "${build_rpath}")
     assert f"first-checkout_INSTALL_PREFIX:STRING={first_prefix}" in cache_text
     result = subprocess.run([cmake, "--build", cfg["build"]], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+    clean_environment = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("DYLD_") and key not in ("LD_LIBRARY_PATH", "LD_PRELOAD")
+    }
+    subprocess.run(
+        [str(Path(cfg["build"]) / "first-checkout" / "example")],
+        env=clean_environment, check=True,
+    )
     for name, prefixes in [
-        ("first-checkout", [first_prefix, second_prefix, dependency_prefix]),
         ("second", [second_prefix]),
+        ("first-checkout", [first_prefix, second_prefix]),
     ]:
         rpath, augmentation = (Path(cfg["build"]) / name / "rpath.txt").read_text().split("|")
         expected = [str(prefix / lib) for prefix in prefixes for lib in ("lib", "lib64")]
@@ -241,14 +401,27 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-rpath.txt" "${build_rpath}")
             text=True,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        if shutil.which("otool"):
-            dylib = prefixes[0] / "lib" / f"lib{name}.dylib"
+        binaries = [prefixes[0] / "lib" / f"lib{name}{suffix}"]
+        if name == "first-checkout":
+            binaries.append(first_prefix / "bin" / "example")
+        for binary in binaries:
             commands = subprocess.run(
-                ["otool", "-l", str(dylib)], capture_output=True, text=True, check=True
+                [inspector, "-l" if sys.platform == "darwin" else "-d", str(binary)],
+                capture_output=True, text=True, check=True,
             ).stdout
             assert str(view) not in commands
-            for directory in expected:
-                assert f"path {directory} (offset" in commands
+            assert "._view" not in commands
+            assert cfg["build"] not in commands
+            if sys.platform == "darwin":
+                actual = re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset", commands)
+            else:
+                paths = re.findall(r"\((?:RPATH|RUNPATH)\).*?\[(.*?)\]", commands)
+                actual = [directory for path in paths for directory in path.split(":")]
+            assert actual == expected
+    # Installed code cannot accidentally use an automatically added build-tree path.
+    Path(cfg["build"]).rename(Path(cfg["build"]).with_name("hidden-build"))
+    dependency_build.rename(tmp_path / "hidden-dependency-build")
+    subprocess.run([str(first_prefix / "bin" / "example")], env=clean_environment, check=True)
 
 
 @pytest.mark.parametrize("override", [None, "ON", "OFF", ""])
