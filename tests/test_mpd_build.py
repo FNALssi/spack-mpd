@@ -2,7 +2,7 @@ import types
 
 import pytest
 
-from spack.extensions.mpd import build
+from spack.extensions.mpd import build, install
 
 
 def test_build_targets_from_packages_accepts_repo_or_package_name(tmp_path):
@@ -83,3 +83,59 @@ def test_process_configures_when_requested(
     )
     assert calls == ([(cfg, defines)] if defines or configure_only or not has_cache else [])
     assert len(builds) == (0 if configure_only else 1)
+
+
+@pytest.mark.parametrize("failure", ["stale", "cmake", "registration", None])
+def test_install_does_not_rebuild_developed_packages(monkeypatch, tmp_path, failure):
+    cfg = {
+        "name": "example", "build": str(tmp_path), "local": "/local",
+        "packages": {"package": {}}, "srcs": {"package": "checkout"},
+    }
+    spec = types.SimpleNamespace(
+        name="package", prefix="/prefix", dag_hash=lambda: "current",
+        installed=failure != "registration",
+    )
+    dag_hash = "old" if failure == "stale" else "current"
+    (tmp_path / "CMakeCache.txt").write_text(
+        f"checkout_HASH:STRING={dag_hash}\ncheckout_INSTALL_PREFIX:STRING=/prefix\n"
+    )
+    calls = []
+
+    class Environment:
+        def all_specs(self):
+            return [spec]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def write_transaction(self):
+            return self
+
+        def install_all(self):
+            calls.append("install_all")
+
+        def write(self):
+            calls.append("write")
+
+    monkeypatch.setattr(install, "preconditions", lambda *args: None)
+    monkeypatch.setattr(install, "require_safe_project_mutation", lambda: None)
+    monkeypatch.setattr(install, "selected_project_config", lambda: cfg)
+    monkeypatch.setattr(install, "activate_development_environment", lambda _: None)
+    monkeypatch.setattr(install.ev, "read", lambda _: Environment())
+    monkeypatch.setattr(install, "update", lambda *args, **kwargs: calls.append("update"))
+
+    def run(*args, **kwargs):
+        calls.append("cmake")
+        return types.SimpleNamespace(returncode=1 if failure == "cmake" else 0)
+
+    monkeypatch.setattr(install.subprocess, "run", run)
+    if failure:
+        with pytest.raises(SystemExit):
+            install.process(types.SimpleNamespace(verbose=False))
+        assert calls == ([] if failure == "stale" else ["cmake"])
+    else:
+        install.process(types.SimpleNamespace(verbose=False))
+        assert calls == ["cmake", "install_all", "write", "update"]

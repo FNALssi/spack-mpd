@@ -20,6 +20,7 @@ import spack.store
 import spack.util.spack_yaml as syaml
 from spack import traverse
 from spack.spec import InstallStatus, Spec
+from spack.util.environment import filter_system_paths
 
 from .config import update
 from .spack_compat import config_set, install_status, tty
@@ -112,7 +113,7 @@ def metadata_path(project_config):
     return Path(project_config["top"]) / ".mpd"
 
 
-def cmake_develop(project_config, package_cmake_args):
+def cmake_develop(project_config, package_cmake_args, install_prefixes, dependencies):
     project_name = project_config["name"]
     output_path = metadata_path(project_config)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -138,6 +139,19 @@ endif()
         for name, args in package_cmake_args.items():
             source_name = project_config["srcs"].get(name, name)
             out.write(f"# {name} variables\n" + cmake_package_variables(source_name, args))
+        for name, prefixes in install_prefixes.items():
+            source_name = project_config["srcs"].get(name, name)
+            out.write(f'set("{cmake_string(source_name)}_INSTALL_RPATH_PREFIXES"\n')
+            for prefix in prefixes:
+                out.write(f'  "{cmake_string(prefix)}"\n')
+            out.write(")\n")
+        for name, dag_hash, prefix in dependencies:
+            source_name = project_config["srcs"].get(name, name)
+            for suffix, value in (("HASH", dag_hash), ("INSTALL_PREFIX", prefix)):
+                out.write(
+                    f'set("{cmake_string(source_name)}_{suffix}" "{cmake_string(value)}"\n'
+                    f'    CACHE STRING "MPD package {suffix.lower()}" FORCE)\n'
+                )
         out.write(
             f"""set(CWD "{cmake_string(file_dir)}")
 set(MPD_SOURCE_DIR "{cmake_string(project_config['source'])}")
@@ -151,17 +165,35 @@ function(develop pkg)
   set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
   install(CODE "execute_process(COMMAND spack python ensure-install-directory.py\\
                                         {project_name} ${{${{pkg}}_HASH}}\\
-                                WORKING_DIRECTORY ${{CWD}})")
+                                WORKING_DIRECTORY ${{CWD}} COMMAND_ERROR_IS_FATAL ANY)")
   install(CODE "set(CMAKE_INSTALL_PREFIX ${{${{pkg}}_INSTALL_PREFIX}})")
   string(REPLACE "-" "_" pkg_with_underscores ${{pkg}})
   string(TOLOWER "${{pkg_with_underscores}}" pkg_with_underscores)
   if (COMMAND set_${{pkg_with_underscores}}_variables)
     cmake_language(CALL "set_${{pkg_with_underscores}}_variables")
   endif()
+  # Inspect installations at configure time, after dependencies have been installed.
+  set(CMAKE_INSTALL_RPATH "")
+  set(CMAKE_INSTALL_RPATH_USE_LINK_PATH OFF)
+  foreach(prefix IN LISTS ${{pkg}}_INSTALL_RPATH_PREFIXES)
+    # Developed packages may not have installation directories yet.
+    list(APPEND CMAKE_INSTALL_RPATH "${{prefix}}/lib" "${{prefix}}/lib64")
+    file(GLOB_RECURSE library_dirs LIST_DIRECTORIES true "${{prefix}}/*")
+    foreach(directory IN LISTS library_dirs)
+      get_filename_component(directory_name "${{directory}}" NAME)
+      if(IS_DIRECTORY "${{directory}}" AND directory_name MATCHES "^lib(64)?$")
+        list(APPEND CMAKE_INSTALL_RPATH "${{directory}}")
+      endif()
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
+  # Reserve load-command space for installation, and keep view-based build discovery.
+  list(APPEND CMAKE_BUILD_RPATH ${{CMAKE_INSTALL_RPATH}})
+  list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
   add_subdirectory("${{MPD_SOURCE_DIR}}/${{pkg}}" "${{CMAKE_BINARY_DIR}}/${{pkg}}")
   install(CODE "execute_process(COMMAND spack python add-to-database.py\\
                                         {project_name} ${{${{pkg}}_HASH}}\\
-                                WORKING_DIRECTORY ${{CWD}})")
+                                WORKING_DIRECTORY ${{CWD}} COMMAND_ERROR_IS_FATAL ANY)")
 endfunction()
 """
         )
@@ -229,8 +261,7 @@ def cmake_presets(project_config, dependencies, cetmodules4, view_path):
         "CMAKE_CXX_STANDARD_REQUIRED": {"type": "BOOL", "value": "ON"},
         "CMAKE_CXX_STANDARD": {"type": "STRING", "value": cxxstd},
         "CMAKE_BUILD_RPATH": {"type": "STRING", "value": rpath_value},
-        "CMAKE_INSTALL_RPATH_USE_LINK_PATH": {"type": "BOOL", "value": "ON"},
-        "CMAKE_INSTALL_RPATH": {"type": "STRING", "value": rpath_value},
+        "CMAKE_INSTALL_RPATH_USE_LINK_PATH": {"type": "BOOL", "value": "OFF"},
     }
 
     if cetmodules4:
@@ -307,7 +338,9 @@ def cmake_presets(project_config, dependencies, cetmodules4, view_path):
         json.dump(presets, f, indent=4)
 
 
-def make_cmake_files(project_config, cmake_args, dependencies, cetmodules4, view_path):
+def make_cmake_files(
+    project_config, cmake_args, dependencies, cetmodules4, view_path, install_prefixes
+):
     source_path = Path(project_config["source"])
     legacy_files = [
         source_path / name for name in ("CMakeLists.txt", "develop.cmake", "CMakePresets.json")
@@ -319,7 +352,7 @@ def make_cmake_files(project_config, cmake_args, dependencies, cetmodules4, view
             "Files matching MPD's former generated-file locations were found. MPD no longer "
             f"uses them; inspect them before deciding whether to remove them:\n{paths}"
         )
-    cmake_develop(project_config, cmake_args)
+    cmake_develop(project_config, cmake_args, install_prefixes, dependencies)
     cmake_lists(project_config, dependencies, cetmodules4)
     cmake_presets(project_config, dependencies, cetmodules4, view_path)
 
@@ -380,6 +413,26 @@ def ordered_roots(env, package_requirements):
 
     sorted_packages = toposort_packages(parent_children)
     return [install_prefixes[p] for p in sorted_packages]
+
+
+def installation_prefixes(env, packages):
+    """Collect per-package prefixes covered by Spack's buildcache relocation."""
+    result = {}
+    for spec in env.all_specs():
+        if spec.name not in packages:
+            continue
+        dependencies = list(spec.traverse(root=True, deptype="link", order="breadth"))
+        dependencies.extend(spec.dependencies(deptype="run"))
+        # Apple system recipes use SDK prefixes; their libraries are supplied by macOS.
+        prefixes = [
+            str(dep.prefix)
+            for dep in dependencies
+            if not (sys.platform == "darwin" and Path(dep.prefix).suffix == ".sdk")
+        ]
+        result[spec.name] = filter_system_paths(
+            list(dict.fromkeys(prefixes))
+        )
+    return result
 
 
 def verify_develop_versions(packages) -> None:
@@ -1034,12 +1087,18 @@ def concretize_project(project_config, yes_to_all):
     tty.info(cyan("Creating local development environment"))
 
     developed_roots = ordered_roots(env, packages)
+    install_prefixes = installation_prefixes(env, packages)
     promoted_dependencies, supplemental_roots, cetmodules4 = collect_first_order_dependencies(
         env, packages, project_config
     )
 
     env = finalize_environment(project_config, packages, promoted_dependencies, supplemental_roots)
     make_cmake_files(
-        project_config, cmake_args, developed_roots, cetmodules4, Path(env.view_path_default)
+        project_config,
+        cmake_args,
+        developed_roots,
+        cetmodules4,
+        Path(env.view_path_default),
+        install_prefixes,
     )
     handle_installation(project_config, env, packages, yes_to_all, compiler_symlinks_dir)

@@ -1,5 +1,4 @@
 import sys
-import traceback
 
 import spack.environment as ev
 import spack.store
@@ -7,10 +6,7 @@ import spack.store
 
 def add_to_database(project_name: str, dag_hash: str):
     env = ev.read(project_name)
-    try:
-        spack.store.STORE.db.add(env.get_one_by_hash(dag_hash))
-    except Exception:
-        print(traceback.format_exc())
+    spack.store.STORE.db.add(env.get_one_by_hash(dag_hash))
 
 
 if __name__ == "__main__":

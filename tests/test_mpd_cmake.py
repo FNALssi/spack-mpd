@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,7 @@ def test_cmake_files_are_written_to_metadata(monkeypatch, tmp_path):
         [("package", "hash", "/install/prefix")],
         cetmodules4=False,
         view_path=tmp_path / "view",
+        install_prefixes={},
     )
 
     metadata = Path(cfg["top"]) / ".mpd"
@@ -74,6 +76,7 @@ def test_package_presets_use_checkout_directory_name(monkeypatch, tmp_path):
         [("package", "hash", "/install/prefix")],
         cetmodules4=False,
         view_path=tmp_path / "view",
+        install_prefixes={},
     )
 
     presets = json.loads((Path(cfg["top"]) / ".mpd" / "CMakePresets.json").read_text())
@@ -88,7 +91,9 @@ def test_legacy_cmake_files_are_preserved_and_warned(monkeypatch, tmp_path, caps
     legacy.write_text("user-owned")
     monkeypatch.setattr(concretize, "runtime_library_dirs", lambda _: [])
 
-    concretize.make_cmake_files(cfg, {}, [], cetmodules4=False, view_path=tmp_path / "view")
+    concretize.make_cmake_files(
+        cfg, {}, [], cetmodules4=False, view_path=tmp_path / "view", install_prefixes={}
+    )
 
     assert legacy.read_text() == "user-owned"
     assert str(legacy) in capsys.readouterr().err
@@ -111,6 +116,139 @@ def test_configure_uses_metadata_as_source(monkeypatch, tmp_path):
 
 def test_cmake_string_escapes_significant_characters():
     assert concretize.cmake_string('a b\\c;d"${HOME}') == 'a b\\\\c\\;d\\"\\${HOME}'
+
+
+def test_installation_prefixes_follow_runtime_dependencies(monkeypatch):
+    monkeypatch.setattr(concretize.sys, "platform", "darwin")
+    link = SimpleNamespace(name="link", prefix="/store/link")
+    run = SimpleNamespace(name="run", prefix="/store/run")
+    system = SimpleNamespace(name="glibc", prefix="/usr")
+    sdk = SimpleNamespace(name="apple-gl", prefix="/SDKs/MacOSX.sdk")
+    first = SimpleNamespace(name="first", prefix="/store/first")
+    second = SimpleNamespace(name="second", prefix="/store/second")
+
+    def traverse(**kwargs):
+        assert kwargs == {"root": True, "deptype": "link", "order": "breadth"}
+        return [first, second, link, system, sdk]
+
+    def dependencies(**kwargs):
+        assert kwargs == {"deptype": "run"}
+        return [link, run]
+
+    first.traverse = traverse
+    first.dependencies = dependencies
+    second.traverse = lambda **kwargs: [second, link]
+    second.dependencies = lambda **kwargs: []
+    env = SimpleNamespace(all_specs=lambda: [first, second, link, run, system])
+    assert concretize.installation_prefixes(env, {"first", "second"}) == {
+        "first": ["/store/first", "/store/second", "/store/link", "/store/run"],
+        "second": ["/store/second", "/store/link"],
+    }
+
+
+def test_install_rpaths_use_package_installations(tmp_path):
+    cmake = shutil.which("cmake")
+    if not cmake or not shutil.which("cc"):
+        pytest.skip("CMake and a C compiler are required to test target RPATH configuration")
+    cfg = project(tmp_path)
+    cfg["srcs"] = {"first": "first-checkout", "second": "second"}
+    first_prefix = tmp_path / "store" / "first"
+    second_prefix = tmp_path / "store" / "second"
+    dependency_prefix = tmp_path / "store" / "dependency"
+    view = tmp_path / "view"
+    (view / "lib").mkdir(parents=True)
+    for name in cfg["srcs"].values():
+        source = Path(cfg["source"]) / name
+        source.mkdir()
+        (source / "library.c").write_text("int example(void) { return 0; }\n")
+        (source / "CMakeLists.txt").write_text(
+            """cmake_minimum_required(VERSION 3.24)
+project(PACKAGE_NAME LANGUAGES C)
+add_library(${PROJECT_NAME} SHARED library.c)
+install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION lib)
+get_target_property(rpath ${PROJECT_NAME} INSTALL_RPATH)
+get_target_property(augmentation ${PROJECT_NAME} INSTALL_RPATH_USE_LINK_PATH)
+get_target_property(build_rpath ${PROJECT_NAME} BUILD_RPATH)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rpath.txt"
+     "${rpath}|${augmentation}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-rpath.txt" "${build_rpath}")
+""".replace("PACKAGE_NAME", name)
+        )
+    concretize.make_cmake_files(
+        cfg,
+        {},
+        [("first", "first-hash", str(first_prefix)), ("second", "second-hash", str(second_prefix))],
+        cetmodules4=False,
+        view_path=view,
+        install_prefixes={
+            "first": [str(first_prefix), str(second_prefix), str(dependency_prefix)],
+            "second": [str(second_prefix)],
+        },
+    )
+    # Dependencies can be installed after metadata generation.
+    develop = (Path(cfg["top"]) / ".mpd" / "develop.cmake").read_text()
+    assert (
+        'set("first-checkout_INSTALL_RPATH_PREFIXES"\n'
+        f'  "{first_prefix}"\n'
+        f'  "{second_prefix}"\n'
+        f'  "{dependency_prefix}"\n'
+        ")\n"
+    ) in develop
+    nested = dependency_prefix / "oneapi" / "tbb" / "lib"
+    nested.mkdir(parents=True)
+    (nested / "libdependency.so").write_text("")
+    (view / "lib" / "libdependency.so").symlink_to(nested / "libdependency.so")
+    metadata = Path(cfg["top"]) / ".mpd"
+    presets = json.loads((metadata / "CMakePresets.json").read_text())
+    cache = presets["configurePresets"][0]["cacheVariables"]
+    assert cache["CMAKE_BUILD_RPATH"]["value"] == str(view / "lib")
+    assert cache["CMAKE_INSTALL_RPATH_USE_LINK_PATH"]["value"] == "OFF"
+    assert "CMAKE_INSTALL_RPATH" not in cache
+    result = subprocess.run(
+        [
+            cmake, "--preset", "default", "-S", str(metadata), "-B", cfg["build"],
+            "-Dfirst-checkout_HASH=stale", "-Dfirst-checkout_INSTALL_PREFIX=/stale",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    cache_text = (Path(cfg["build"]) / "CMakeCache.txt").read_text()
+    assert "first-checkout_HASH:STRING=first-hash" in cache_text
+    assert f"first-checkout_INSTALL_PREFIX:STRING={first_prefix}" in cache_text
+    result = subprocess.run([cmake, "--build", cfg["build"]], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, prefixes in [
+        ("first-checkout", [first_prefix, second_prefix, dependency_prefix]),
+        ("second", [second_prefix]),
+    ]:
+        rpath, augmentation = (Path(cfg["build"]) / name / "rpath.txt").read_text().split("|")
+        expected = [str(prefix / lib) for prefix in prefixes for lib in ("lib", "lib64")]
+        if name == "first-checkout":
+            expected.append(str(nested))
+        assert rpath.split(";") == expected
+        assert augmentation == "OFF"
+        assert str(view) not in rpath
+        build_rpath = (Path(cfg["build"]) / name / "build-rpath.txt").read_text().split(";")
+        assert build_rpath == [str(view / "lib"), *expected]
+        # Install the subdirectory directly, without MPD's Spack registration hooks.
+        result = subprocess.run(
+            [
+                cmake, f"-DCMAKE_INSTALL_PREFIX={prefixes[0]}", "-P",
+                str(Path(cfg["build"]) / name / "cmake_install.cmake"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        if shutil.which("otool"):
+            dylib = prefixes[0] / "lib" / f"lib{name}.dylib"
+            commands = subprocess.run(
+                ["otool", "-l", str(dylib)], capture_output=True, text=True, check=True
+            ).stdout
+            assert str(view) not in commands
+            for directory in expected:
+                assert f"path {directory} (offset" in commands
 
 
 @pytest.mark.parametrize("override", [None, "ON", "OFF", ""])
@@ -139,7 +277,7 @@ function(deferred_value)
 endfunction()
 """
         )
-    concretize.cmake_develop(cfg, args)
+    concretize.cmake_develop(cfg, args, {}, [])
     metadata = Path(cfg["top"]) / ".mpd"
     (metadata / "CMakeLists.txt").write_text(
         """cmake_minimum_required(VERSION 3.24)
@@ -183,7 +321,9 @@ option(SHARED "Shared option" ON)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/value.txt" "${SHARED}")
 """
         )
-    concretize.cmake_develop(cfg, {"first": ["-DSHARED:BOOL=ON"], "second": ["-DSHARED:BOOL=OFF"]})
+    concretize.cmake_develop(
+        cfg, {"first": ["-DSHARED:BOOL=ON"], "second": ["-DSHARED:BOOL=OFF"]}, {}, []
+    )
     concretize.cmake_lists(cfg, [(name, "hash", "/prefix") for name in cfg["srcs"]], False)
     metadata = Path(cfg["top"]) / ".mpd"
     command = [cmake, "-S", str(metadata), "-B", cfg["build"]]
