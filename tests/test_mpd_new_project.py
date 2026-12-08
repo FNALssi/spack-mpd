@@ -4,16 +4,21 @@
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 import contextlib
 import re
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 import spack.cmd
+import spack.environment as ev
+import spack.store
 import spack.util.spack_yaml as syaml
-from spack.extensions.mpd import concretize, config, refresh
-from spack.extensions.mpd.spack_compat import fs
+from spack.extensions.mpd import concretize, config, install, refresh
+from spack.extensions.mpd.spack_compat import add_concrete_root, fs
 from spack.main import SpackCommand, SpackCommandError
 from spack.spec import Spec
+
+pytest_plugins = ["spack.test.conftest"]
 
 
 # The default value of the top-level directory changes depending on the working
@@ -504,8 +509,8 @@ def test_dependency_only_constraint_skips_inactive_variants(monkeypatch, inactiv
     assert selected.satisfies(constraint)
 
 
-def test_collect_first_order_dependencies_merges_origins(monkeypatch):
-    dependency = Spec("dependency@=2.0+shared")
+def test_collect_first_order_dependencies_merges_origins(monkeypatch, default_mock_concretization):
+    dependency = default_mock_concretization("libelf")
     dependency.external_path = None
     edge = SimpleNamespace(
         spec=dependency, virtuals=(), depflag=concretize.dt.LINK | concretize.dt.RUN
@@ -517,7 +522,7 @@ def test_collect_first_order_dependencies_merges_origins(monkeypatch):
         injected_edges.append(SimpleNamespace(spec=spec, virtuals=(), depflag=concretize.dt.BUILD))
     parents = [SimpleNamespace(name=name) for name in ("developed-a", "developed-b")]
     recipe_dependency = SimpleNamespace(
-        spec=Spec("dependency@2:"), depflag=concretize.dt.LINK | concretize.dt.RUN
+        spec=Spec("libelf"), depflag=concretize.dt.LINK | concretize.dt.RUN
     )
 
     class Environment:
@@ -538,7 +543,7 @@ def test_collect_first_order_dependencies_merges_origins(monkeypatch):
     monkeypatch.setattr(
         concretize,
         "_dependency_only_constraint",
-        lambda selected, dependencies: Spec("dependency@=2.0+shared"),
+        lambda selected, dependencies: Spec("libelf"),
     )
     monkeypatch.setattr(spack.cmd, "parse_specs", lambda _: [Spec("gcc@=12")])
 
@@ -547,26 +552,28 @@ def test_collect_first_order_dependencies_merges_origins(monkeypatch):
     )
 
     assert len(promoted) == 1
-    assert promoted[0].constraint.satisfies("dependency@=2.0+shared")
+    assert promoted[0].constraint == Spec("libelf")
+    assert promoted[0].selected_spec is dependency
     assert [origin.developed_package for origin in promoted[0].origins] == [
         "developed-a",
         "developed-b",
     ]
     assert all(
-        origin.recipe_constraint.satisfies("dependency@2:") for origin in promoted[0].origins
+        origin.recipe_constraint.satisfies("libelf") for origin in promoted[0].origins
     )
     assert all(origin.deptypes == frozenset({"link", "run"}) for origin in promoted[0].origins)
     assert supplemental == {"cmake"}
     assert cetmodules4 is True
 
 
-def test_verify_promoted_dependencies_accepts_satisfying_root():
-    root = Spec("dependency@1.2+shared")
+def test_verify_promoted_dependencies_accepts_satisfying_root(default_mock_concretization):
+    root = default_mock_concretization("libelf")
     promoted = concretize.PromotedDependency(
-        Spec("dependency@1.2+shared"),
+        Spec("libelf"),
+        root,
         (
             concretize.DependencyOrigin(
-                "developed", Spec("dependency@1:"), frozenset({"link", "run"})
+                "developed", Spec("libelf"), frozenset({"link", "run"})
             ),
         ),
     )
@@ -578,11 +585,12 @@ def test_verify_promoted_dependencies_accepts_satisfying_root():
     concretize.verify_promoted_dependencies(Environment(), (promoted,))
 
 
-def test_verify_promoted_dependencies_reports_recipe_violation(capsys):
-    root = Spec("dependency@1.2")
+def test_verify_promoted_dependencies_reports_recipe_violation(capsys, default_mock_concretization):
+    root = default_mock_concretization("libelf@0.8.13")
     promoted = concretize.PromotedDependency(
-        Spec("dependency@1.2"),
-        (concretize.DependencyOrigin("developed", Spec("dependency@2:"), frozenset({"link"})),),
+        Spec("libelf@0.8.13"),
+        root,
+        (concretize.DependencyOrigin("developed", Spec("libelf@1:"), frozenset({"link"})),),
     )
 
     class Environment:
@@ -595,67 +603,357 @@ def test_verify_promoted_dependencies_reports_recipe_violation(capsys):
     error = capsys.readouterr().err
     assert "developed package: developed" in error
     assert "dependency types: link" in error
-    assert "recipe constraint: dependency@2:" in error
-    assert "result: dependency@1.2" in error
+    assert "recipe constraint: libelf@1:" in error
+    assert "result: libelf@0.8.13" in error
 
 
-def test_finalize_environment_verifies_both_concretizations(monkeypatch, tmp_path):
-    commands = []
-    root_reuse = []
-    environments = [object(), object()]
-    verified = []
+@pytest.fixture
+def dependency_projection(tmp_path, monkeypatch, default_mock_concretization):
+    # ROOT-shaped regression: identical root configuration, compatible but distinct DAGs.
+    developed = default_mock_concretization("mpileaks ^callpath@1.0 %c=gcc@9.4.0 ^dyninst@8.1.1")
+    selected = developed["callpath"]
+    alternative = default_mock_concretization("callpath@1.0 %c=gcc@10.2.1 ^dyninst@8.2")
+    constraint = Spec("callpath@=1.0")
     promoted = concretize.PromotedDependency(
-        Spec("dependency@1.2"),
-        (concretize.DependencyOrigin("developed", Spec("dependency@1:"), frozenset()),),
+        constraint,
+        selected,
+        (concretize.DependencyOrigin("mpileaks", Spec("callpath"), frozenset({"link", "run"})),),
+    )
+    local = tmp_path / "local"
+    local.mkdir()
+    concretize.make_yaml_file(
+        "spack",
+        {
+            "spack": {
+                "specs": ["mpileaks"],
+                "view": False,
+                "concretizer": {"unify": True, "reuse": {"roots": False, "from": []}},
+            }
+        },
+        prefix=str(local),
+    )
+    named = ev.create_in_dir(str(tmp_path / "named"))
+    named.update_default_view(False)
+    add_concrete_root(named, Spec("mpileaks"), developed)
+    named.write()
+    updates = []
+    monkeypatch.setattr(concretize, "update", lambda *args, **kwargs: updates.append(kwargs))
+    return SimpleNamespace(
+        config={"local": str(local)},
+        named=named,
+        promoted=promoted,
+        selected=selected,
+        alternative=alternative,
+        updates=updates,
     )
 
-    monkeypatch.setattr(concretize, "_run", lambda command: commands.append(command))
-    monkeypatch.setattr(
-        concretize, "enable_dependency_root_reuse", lambda path: root_reuse.append(path)
-    )
-    monkeypatch.setattr(concretize.ev, "Environment", lambda _: environments.pop(0))
-    monkeypatch.setattr(
-        concretize,
-        "verify_promoted_dependencies",
-        lambda env, dependencies: verified.append((env, dependencies)),
-    )
-    monkeypatch.setattr(concretize, "update", lambda *args, **kwargs: None)
 
+def test_verify_promoted_dependencies_reports_missing_root(dependency_projection, capsys):
+    case = dependency_projection
+    environment = SimpleNamespace(concrete_roots=lambda: [])
+    with pytest.raises(SystemExit):
+        concretize.verify_promoted_dependencies(environment, (case.promoted,))
+    error = capsys.readouterr().err
+    assert "dependency: callpath" in error
+    assert f"expected hash: {case.selected.dag_hash()}" in error
+    assert "actual hash: <missing>" in error
+
+
+def test_collect_rejects_equal_constraints_with_different_selected_hashes(
+    dependency_projection, monkeypatch, capsys
+):
+    case = dependency_projection
+    parents = [SimpleNamespace(name=name) for name in ("developed-a", "developed-b")]
+    selections = dict(zip((p.name for p in parents), (case.selected, case.alternative)))
+    environment = SimpleNamespace(concretized_specs=lambda: [(p.name, p) for p in parents])
+    recipe = SimpleNamespace(spec=Spec("callpath"), depflag=concretize.dt.LINK)
+    original_traverse = concretize.traverse.traverse_edges
+
+    def edges(roots, *args, **kwargs):
+        if roots and any(roots[0] is parent for parent in parents):
+            return [(1, SimpleNamespace(
+                spec=selections[roots[0].name], virtuals=(), depflag=concretize.dt.LINK,
+            ))]
+        return original_traverse(roots, *args, **kwargs)
+
+    monkeypatch.setattr(concretize.traverse, "traverse_edges", edges)
+    monkeypatch.setattr(concretize, "_active_recipe_dependencies", lambda *args: [recipe])
+    with pytest.raises(SystemExit):
+        concretize.collect_first_order_dependencies(
+            environment, {p.name: {} for p in parents}, {"compiler": {"value": "gcc@99"}}
+        )
+    error = capsys.readouterr().err
+    assert "incompatible configurations for promoted dependency callpath" in error
+    for spec, parent in zip((case.selected, case.alternative), parents):
+        assert spec.dag_hash() in error
+        assert parent.name in error
+
+
+def test_finalize_projects_uninstalled_selected_dag_without_database_lookup(
+    dependency_projection, monkeypatch
+):
+    case = dependency_projection
+    assert not case.selected.installed
+    assert case.selected.satisfies(case.promoted.constraint)
+    assert case.alternative.satisfies(case.promoted.constraint)
+    assert case.selected.variants == case.alternative.variants
+    assert case.selected["gcc"].dag_hash() != case.alternative["gcc"].dag_hash()
+    assert case.selected["dyninst"].version != case.alternative["dyninst"].version
+    assert case.selected.dag_hash() != case.alternative.dag_hash()
+    before = case.named._to_lockfile_dict()
+    for method in ("query", "query_by_spec_hash", "get_by_hash"):
+        if hasattr(spack.store.STORE.db, method):
+            monkeypatch.setattr(
+                spack.store.STORE.db, method,
+                lambda *args, **kwargs: pytest.fail("database lookup during projection"),
+            )
+    monkeypatch.setattr(
+        ev.Environment, "concretize",
+        lambda *args, **kwargs: pytest.fail("independent dependency solve"),
+    )
+    result = concretize.finalize_environment(case.config, case.named, (case.promoted,), set())
+    root = next(iter(result.concrete_roots()))
+    assert root.dag_hash() == case.selected.dag_hash()
+    assert root.dag_hash() != case.alternative.dag_hash()
+    assert list(result.user_specs) == [case.promoted.constraint]
+    assert case.named._to_lockfile_dict() == before
+    assert case.updates == [{"status": "concretized"}]
+
+
+def test_finalize_roundtrip_preserves_all_dependency_edges(dependency_projection):
+    case = dependency_projection
+    result = concretize.finalize_environment(case.config, case.named, (case.promoted,), set())
+    reloaded = ev.Environment(case.config["local"])
+
+    def edges(spec):
+        return {
+            (node.dag_hash(), edge.spec.dag_hash(), edge.depflag, tuple(edge.virtuals))
+            for node in spec.traverse(deptype="all")
+            for edge in node.edges_to_dependencies()
+        }
+
+    expected = edges(case.selected)
+    assert any(flag == concretize.dt.BUILD for _, _, flag, _ in expected)
+    assert any("mpi" in virtuals for _, _, _, virtuals in expected)
+    assert any(node.external for node in case.selected.traverse())
+    for environment in (result, reloaded):
+        root = next(iter(environment.concrete_roots()))
+        assert root.eq_dag(case.selected, deptypes=True)
+        assert edges(root) == expected
+
+
+def test_finalize_reuses_supplemental_from_named_dag(
+    dependency_projection, default_mock_concretization, monkeypatch
+):
+    case = dependency_projection
+    client = default_mock_concretization("vtk-m")
+    cmake = client["cmake"]
+    add_concrete_root(case.named, Spec("vtk-m"), client)
+    assert "cmake" not in {s.name for s in case.named.concrete_roots()}
+    monkeypatch.setattr(
+        ev.Environment, "concretize",
+        lambda *args, **kwargs: pytest.fail("supplemental already selected"),
+    )
+    result = concretize.finalize_environment(case.config, case.named, (case.promoted,), {"cmake"})
+    assert {s.name: s.dag_hash() for s in result.concrete_roots()} == {
+        "callpath": case.selected.dag_hash(), "cmake": cmake.dag_hash(),
+    }
+
+
+def test_finalize_omits_duplicate_supplemental_root(dependency_projection, monkeypatch):
+    case = dependency_projection
+    monkeypatch.setattr(
+        ev.Environment, "concretize",
+        lambda *args, **kwargs: pytest.fail("duplicate supplemental solve"),
+    )
     result = concretize.finalize_environment(
-        {"local": str(tmp_path)}, {"developed": {}}, (promoted,), {"cmake"}
+        case.config, case.named, (case.promoted,), {"callpath"},
     )
-
-    assert commands == [
-        ["spack", "-D", str(tmp_path), "add", "cmake", "dependency@1.2"],
-        ["spack", "-D", str(tmp_path), "concretize"],
-        ["spack", "-D", str(tmp_path), "rm", "developed"],
-        ["spack", "-D", str(tmp_path), "concretize"],
-    ]
-    assert root_reuse == [str(tmp_path)]
-    assert len(verified) == 2
-    assert verified[0][1] == (promoted,)
-    assert verified[1][1] == (promoted,)
-    assert result is verified[1][0]
+    assert list(result.user_specs) == [case.promoted.constraint]
+    assert len(list(result.concrete_roots())) == 1
 
 
-def test_finalize_environment_omits_duplicate_supplemental_root(monkeypatch, tmp_path):
-    commands = []
-    promoted = concretize.PromotedDependency(
-        Spec("cmake@=3.31"),
-        (concretize.DependencyOrigin("developed", Spec("cmake@3.24:"), frozenset()),),
+def test_finalize_incremental_supplemental_preserves_promoted_dag(
+    dependency_projection, monkeypatch
+):
+    case = dependency_projection
+    calls = []
+    original = ev.Environment.concretize
+
+    def incremental(environment, *args, **kwargs):
+        calls.append(kwargs)
+        assert next(iter(environment.concrete_roots())).dag_hash() == case.selected.dag_hash()
+        return original(environment, *args, **kwargs)
+
+    monkeypatch.setattr(ev.Environment, "concretize", incremental)
+    result = concretize.finalize_environment(case.config, case.named, (case.promoted,), {"cmake"})
+    assert calls == [{"force": False}]
+    assert {s.name for s in result.concrete_roots()} == {"callpath", "cmake"}
+    concretize.verify_promoted_dependencies(result, (case.promoted,))
+
+
+def test_finalize_rejects_conflicting_supplemental(dependency_projection, capsys):
+    case = dependency_projection
+    with pytest.raises(SystemExit):
+        concretize.finalize_environment(case.config, case.named, (case.promoted,), {"callpath@2:"})
+    assert "conflicts with preserved dependency" in capsys.readouterr().err
+    assert not case.updates
+
+
+def test_finalize_incremental_solver_failure_does_not_force(
+    dependency_projection, monkeypatch, capsys
+):
+    case = dependency_projection
+    calls = []
+
+    def fail(environment, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("try --force")
+
+    monkeypatch.setattr(ev.Environment, "concretize", fail)
+    with pytest.raises(SystemExit):
+        concretize.finalize_environment(case.config, case.named, (case.promoted,), {"cmake"})
+    error = capsys.readouterr().err
+    assert calls == [{"force": False}]
+    assert "Cannot resolve supplemental roots cmake" in error
+    assert "MPD will not force reconcretization" in error
+    assert "refresh the project" in error
+    assert not case.updates
+
+
+def test_finalize_rejects_incremental_promoted_hash_mutation(
+    dependency_projection, monkeypatch, capsys
+):
+    case = dependency_projection
+
+    def mutate(environment, **kwargs):
+        assert kwargs == {"force": False}
+        environment.remove(case.promoted.constraint, force=True)
+        add_concrete_root(environment, case.promoted.constraint, case.alternative)
+
+    monkeypatch.setattr(ev.Environment, "concretize", mutate)
+    with pytest.raises(SystemExit):
+        concretize.finalize_environment(case.config, case.named, (case.promoted,), {"cmake"})
+    error = capsys.readouterr().err
+    assert "dependency: callpath" in error
+    assert "developed package: mpileaks" in error
+    assert f"expected hash: {case.selected.dag_hash()}" in error
+    assert f"actual hash: {case.alternative.dag_hash()}" in error
+    assert not case.updates
+
+
+def test_finalize_real_incremental_conflict_reports_preserved_dags(dependency_projection, capsys):
+    case = dependency_projection
+    with pytest.raises(SystemExit):
+        concretize.finalize_environment(case.config, case.named, (case.promoted,), {"cmake@999:"})
+    error = capsys.readouterr().err
+    assert "Cannot resolve supplemental roots cmake@999:" in error
+    assert "MPD will not force reconcretization" in error
+    assert not case.updates
+
+
+def test_finalize_rejects_hash_mutation_after_write_reload(
+    dependency_projection, monkeypatch, capsys
+):
+    case = dependency_projection
+    original = ev.Environment.write
+
+    def write_wrong_root(environment, *args, **kwargs):
+        environment.remove(case.promoted.constraint, force=True)
+        add_concrete_root(environment, case.promoted.constraint, case.alternative)
+        return original(environment, *args, **kwargs)
+
+    monkeypatch.setattr(ev.Environment, "write", write_wrong_root)
+    with pytest.raises(SystemExit):
+        concretize.finalize_environment(case.config, case.named, (case.promoted,), set())
+    error = capsys.readouterr().err
+    assert f"expected hash: {case.selected.dag_hash()}" in error
+    assert f"actual hash: {case.alternative.dag_hash()}" in error
+    assert not case.updates
+
+
+def test_refresh_reprojects_new_authoritative_named_selection(dependency_projection, monkeypatch):
+    case = dependency_projection
+    concretize.finalize_environment(case.config, case.named, (case.promoted,), set())
+    cfg = dict(case.config, name="project", packages={"mpileaks": {}}, ignored=[])
+    new_named = ev.create_in_dir(str(case.named.path) + "-refreshed")
+    new_named.update_default_view(False)
+    add_concrete_root(new_named, case.promoted.constraint, case.alternative)
+    new_promoted = replace(case.promoted, selected_spec=case.alternative)
+    solves = []
+    projected = []
+    monkeypatch.setattr(refresh, "print_config_info", lambda _: None)
+    monkeypatch.setattr(concretize, "prepare_package_requirements", lambda _: (cfg["packages"], {}))
+    monkeypatch.setattr(concretize, "verify_develop_versions", lambda _: None)
+    monkeypatch.setattr(concretize, "setup_environment_items", lambda _: [])
+    monkeypatch.setattr(concretize, "setup_compiler_symlinks", lambda _: None)
+
+    def fresh_named(*args):
+        solves.append(args)
+        assert not ev.is_env_dir(case.config["local"])
+        concretize.make_yaml_file(
+            "spack",
+            {
+                "spack": {
+                    "specs": ["mpileaks"],
+                    "view": False,
+                    "concretizer": {"reuse": {"roots": False, "from": []}},
+                }
+            },
+            prefix=case.config["local"],
+        )
+        return new_named
+
+    monkeypatch.setattr(concretize, "create_initial_environment", fresh_named)
+    monkeypatch.setattr(concretize, "verify_no_missing_intermediate_deps", lambda *args: None)
+    monkeypatch.setattr(concretize, "extract_cmake_args", lambda *args: {})
+    monkeypatch.setattr(concretize, "ordered_roots", lambda *args: [])
+    monkeypatch.setattr(concretize, "installation_prefixes", lambda *args: {})
+    monkeypatch.setattr(
+        concretize, "collect_first_order_dependencies",
+        lambda env, *args: ((new_promoted,), set(), True),
     )
-
-    monkeypatch.setattr(concretize, "_run", lambda command: commands.append(command))
-    monkeypatch.setattr(concretize, "enable_dependency_root_reuse", lambda path: None)
-    monkeypatch.setattr(concretize.ev, "Environment", lambda _: object())
-    monkeypatch.setattr(concretize, "verify_promoted_dependencies", lambda *args: None)
-    monkeypatch.setattr(concretize, "update", lambda *args, **kwargs: None)
-
-    concretize.finalize_environment(
-        {"local": str(tmp_path)}, {"developed": {}}, (promoted,), {"cmake"}
+    monkeypatch.setattr(concretize, "make_cmake_files", lambda *args: None)
+    monkeypatch.setattr(
+        concretize, "handle_installation", lambda cfg, env, *args: projected.append(env)
     )
+    refresh.refresh_project("project", cfg, True)
+    assert len(solves) == 1
+    assert len(projected) == 1
+    root = next(iter(projected[0].concrete_roots()))
+    assert root.dag_hash() == case.alternative.dag_hash()
+    assert root.dag_hash() != case.selected.dag_hash()
 
-    assert commands[0] == ["spack", "-D", str(tmp_path), "add", "cmake@=3.31"]
+
+def test_install_still_calls_named_environment_install_all(
+    dependency_projection, tmp_path, monkeypatch
+):
+    case = dependency_projection
+    calls = []
+    developed = next(s for s in case.named.concrete_roots() if s.name == "mpileaks")
+    (tmp_path / "CMakeCache.txt").write_text(
+        f"mpileaks_HASH:STRING={developed.dag_hash()}\n"
+        f"mpileaks_INSTALL_PREFIX:STRING={developed.prefix}\n"
+    )
+    monkeypatch.setattr(Spec, "installed", property(lambda _: True))
+    monkeypatch.setattr(ev.Environment, "install_all", lambda _: calls.append("install_all"))
+    monkeypatch.setattr(ev.Environment, "write", lambda _: calls.append("write"))
+    monkeypatch.setattr(install, "preconditions", lambda *args: None)
+    monkeypatch.setattr(install, "require_safe_project_mutation", lambda: None)
+    monkeypatch.setattr(
+        install, "selected_project_config", lambda: {
+            "name": "project", "build": str(tmp_path), "local": case.config["local"],
+            "packages": {"mpileaks": {}}, "srcs": {"mpileaks": "mpileaks"},
+        },
+    )
+    monkeypatch.setattr(install.ev, "read", lambda name: case.named)
+    monkeypatch.setattr(install, "activate_development_environment", lambda _: None)
+    monkeypatch.setattr(
+        install.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0)
+    )
+    monkeypatch.setattr(install, "update", lambda *args, **kwargs: calls.append("update"))
+    install.process(SimpleNamespace(verbose=False))
+    assert calls == ["install_all", "write", "update"]
 
 
 def test_enable_dependency_root_reuse_preserves_sources(tmp_path):

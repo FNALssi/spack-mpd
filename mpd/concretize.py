@@ -23,7 +23,7 @@ from spack.spec import InstallStatus, Spec
 from spack.util.environment import filter_system_paths
 
 from .config import update
-from .spack_compat import config_set, install_status, tty
+from .spack_compat import add_concrete_root, config_set, install_status, tty
 from .util import bold, cyan, get_number, gray, make_yaml_file, runtime_library_dirs, yellow
 
 SUBCOMMAND = "new-project"
@@ -43,6 +43,7 @@ class DependencyOrigin:
 @dataclass(frozen=True)
 class PromotedDependency:
     constraint: Spec
+    selected_spec: Spec
     origins: tuple[DependencyOrigin, ...]
 
 
@@ -833,16 +834,23 @@ def collect_first_order_dependencies(env, packages, project_config):
 
             existing = promoted_by_name.get(dep.spec.name)
             if existing is None:
-                promoted_by_name[dep.spec.name] = PromotedDependency(constraint, origins)
-            elif existing.constraint == constraint:
+                promoted_by_name[dep.spec.name] = PromotedDependency(constraint, dep.spec, origins)
+            elif (
+                existing.constraint.intersects(constraint)
+                and existing.selected_spec.dag_hash() == dep.spec.dag_hash()
+            ):
+                merged_constraint = existing.constraint.copy()
+                merged_constraint.constrain(constraint)
                 promoted_by_name[dep.spec.name] = PromotedDependency(
-                    existing.constraint, existing.origins + origins
+                    merged_constraint, existing.selected_spec, existing.origins + origins
                 )
             else:
                 tty.die(
                     "Internal error: unified concretization selected incompatible "
                     f"configurations for promoted dependency {dep.spec.name}:\n"
-                    f" - {existing.constraint}\n - {constraint}"
+                    f" - {existing.constraint} /{existing.selected_spec.dag_hash()} "
+                    f"from {', '.join(o.developed_package for o in existing.origins)}\n"
+                    f" - {constraint} /{dep.spec.dag_hash()} from {s.name}"
                 )
 
     promoted = tuple(promoted_by_name[name] for name in sorted(promoted_by_name))
@@ -861,14 +869,18 @@ def verify_promoted_dependencies(env, promoted_dependencies):
                 result is not None
                 and result.satisfies(promoted.constraint)
                 and result.satisfies(origin.recipe_constraint)
+                and result.dag_hash() == promoted.selected_spec.dag_hash()
             ):
                 continue
 
             details = (
-                f" - developed package: {origin.developed_package}\n"
+                f" - dependency: {promoted.constraint.name}\n"
+                f"   developed package: {origin.developed_package}\n"
                 f"   dependency types: {', '.join(sorted(origin.deptypes))}\n"
                 f"   promoted constraint: {promoted.constraint}\n"
                 f"   recipe constraint: {origin.recipe_constraint}\n"
+                f"   expected hash: {promoted.selected_spec.dag_hash()}\n"
+                f"   actual hash: {result.dag_hash() if result is not None else '<missing>'}\n"
             )
             if result is None:
                 details += "   result: missing promoted root"
@@ -878,7 +890,7 @@ def verify_promoted_dependencies(env, promoted_dependencies):
 
     if failures:
         tty.die(
-            "Finalized dependency roots do not satisfy the constraints selected "
+            "Finalized dependency roots do not match the concrete DAGs and constraints selected "
             "from the developed packages:\n\n" + "\n".join(failures)
         )
 
@@ -895,8 +907,8 @@ def enable_dependency_root_reuse(local_env_dir):
         syaml.dump(env_config, stream=f, default_flow_style=False)
 
 
-def finalize_environment(project_config, packages, promoted_dependencies, supplemental_roots):
-    """Add first-order dependencies and finalize the environment.
+def finalize_environment(project_config, named_env, promoted_dependencies, supplemental_roots):
+    """Project the named environment's selected dependencies into local roots.
 
     Returns:
         ev.Environment: The finalized environment
@@ -905,27 +917,57 @@ def finalize_environment(project_config, packages, promoted_dependencies, supple
 
     new_roots = "Adding the following packages as top-level dependencies:"
     promoted_roots = [str(dep.constraint) for dep in promoted_dependencies]
-    promoted_names = {dep.constraint.name for dep in promoted_dependencies}
-    supplemental = [root for root in supplemental_roots if Spec(root).name not in promoted_names]
+    promoted_by_name = {dep.constraint.name: dep for dep in promoted_dependencies}
+    supplemental = []
+    for root in sorted(supplemental_roots):
+        requirement = Spec(root)
+        promoted = promoted_by_name.get(requirement.name)
+        if promoted is None:
+            supplemental.append(root)
+        elif not promoted.selected_spec.satisfies(requirement):
+            tty.die(
+                f"Supplemental requirement {root} conflicts with preserved dependency "
+                f"{promoted.selected_spec}. Adjust the requirement and refresh the project."
+            )
     sorted_first_order_deps = sorted(promoted_roots + supplemental)
     for dep in sorted_first_order_deps:
         new_roots += f"\n    - {dep}"
     tty.msg(gray(new_roots))
 
-    # Root reuse is disabled for the initial solve so developed packages cannot
-    # conceal recipe updates. The roots added below are dependencies and should
-    # reuse compatible installations selected by that fresh solve.
     enable_dependency_root_reuse(local_env_dir)
-    _run(["spack", "-D", local_env_dir, "add"] + list(sorted_first_order_deps))
+    local_env = ev.Environment(local_env_dir)
+    for root in list(local_env.user_specs):
+        local_env.remove(root, force=True)
+    for promoted in promoted_dependencies:
+        add_concrete_root(local_env, promoted.constraint, promoted.selected_spec)
+    verify_promoted_dependencies(local_env, promoted_dependencies)
 
-    _run(["spack", "-D", local_env_dir, "concretize"])
-    verify_promoted_dependencies(ev.Environment(local_env_dir), promoted_dependencies)
+    unresolved = []
+    for root in supplemental:
+        requirement = Spec(root)
+        selected = next((s for s in named_env.all_specs() if s.satisfies(requirement)), None)
+        if selected is not None:
+            add_concrete_root(local_env, requirement, selected)
+        else:
+            local_env.add(requirement)
+            unresolved.append(root)
+
+    if unresolved:
+        try:
+            with local_env:
+                local_env.concretize(force=False)
+        except Exception as error:
+            # Spack's solver diagnostic suggests --force; that would break MPD's invariant.
+            tty.die(
+                f"Cannot resolve supplemental roots {', '.join(unresolved)} without changing "
+                "the preserved dependency DAGs. Adjust the supplemental requirements or "
+                "named-environment constraints and refresh the project. MPD will not force "
+                f"reconcretization.\nSolver failure: {error}"
+            )
+        verify_promoted_dependencies(local_env, promoted_dependencies)
 
     tty.info(gray("Finalizing concretization"))
-
-    # Lastly, remove the developed packages from the environment
-    _run(["spack", "-D", local_env_dir, "rm"] + list(packages.keys()))
-    _run(["spack", "-D", local_env_dir, "concretize"])
+    local_env.write()
 
     final_env = ev.Environment(local_env_dir)
     verify_promoted_dependencies(final_env, promoted_dependencies)
@@ -1129,7 +1171,7 @@ def concretize_project(project_config, yes_to_all):
         env, packages, project_config
     )
 
-    env = finalize_environment(project_config, packages, promoted_dependencies, supplemental_roots)
+    env = finalize_environment(project_config, env, promoted_dependencies, supplemental_roots)
     make_cmake_files(
         project_config,
         cmake_args,
