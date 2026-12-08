@@ -76,7 +76,9 @@ def process(args):
         print()
         tty.msg(f"Installing {pkg} with command:\n\n" + cyan(all_arguments_str) + "\n")
 
-        subprocess.run(all_arguments, stdout=stdout)
+        result = subprocess.run(all_arguments, stdout=stdout)
+        if result.returncode != 0:
+            tty.die(f"CMake installation of {pkg} failed with exit code {result.returncode}.")
 
         if not args.incremental and preset_obj[pkg + "_HASH"] is not None:
             all_arguments = ["spack", "python", "add-to-database.py", project_name, preset_obj[pkg + "_HASH"]]
