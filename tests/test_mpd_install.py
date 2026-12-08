@@ -1,6 +1,8 @@
 import argparse
 import json
+import os
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,10 +19,13 @@ def install_project(monkeypatch, tmp_path):
         package_build = build / package
         package_build.mkdir(parents=True)
         (package_build / "cmake_install.cmake").touch()
+    first_prefix = tmp_path / "install" / "first"
+    (first_prefix / ".spack").mkdir(parents=True)
+    (first_prefix / ".spack" / "spec.json").touch()
     (source / "CMakePresets.json").write_text(json.dumps({
         "configurePresets": [{"cacheVariables": {
             "first_HASH": "hash",
-            "first_INSTALL_PREFIX": "/install/first",
+            "first_INSTALL_PREFIX": str(first_prefix),
             "second_HASH": None,
             "second_INSTALL_PREFIX": None,
         }}]
@@ -31,12 +36,14 @@ def install_project(monkeypatch, tmp_path):
         "source": str(source),
         "build": str(build),
         "packages": ["first", "second"],
+        "first_prefix": str(first_prefix),
     }
     monkeypatch.setattr(install, "preconditions", MagicMock())
     monkeypatch.setattr(install, "activate_development_environment", MagicMock())
     monkeypatch.setattr(install, "selected_project_config", lambda: config)
     run = MagicMock()
     run.return_value.returncode = 0
+    run.return_value.stdout = ""
     monkeypatch.setattr(install.subprocess, "run", run)
     environment = MagicMock()
     read = MagicMock(return_value=environment)
@@ -65,7 +72,7 @@ def test_install_spack_steps(install_project, incremental):
 
     commands = [call.args[0] for call in run.call_args_list]
     cmake_commands = [
-        ["cmake", "--install", build + "/first", "--prefix", "/install/first"],
+        ["cmake", "--install", build + "/first", "--prefix", config["first_prefix"]],
         ["cmake", "--install", build + "/second"],
     ]
     if incremental:
@@ -122,3 +129,64 @@ def test_install_stops_on_cmake_failure(install_project, incremental, failed_pac
     environment.install_all.assert_not_called()
     environment.write.assert_not_called()
     update.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["spec file", "install directory"])
+def test_incremental_falls_back_to_full_install(install_project, missing):
+    config, run, environment, read, update, warn = install_project
+    first_prefix = Path(config["first_prefix"])
+    (first_prefix / ".spack" / "spec.json").unlink()
+    if missing == "install directory":
+        (first_prefix / ".spack").rmdir()
+        first_prefix.rmdir()
+
+    install.process(install_args(True))
+
+    commands = [call.args[0] for call in run.call_args_list]
+    assert ["spack", "python", "ensure-install-directory.py", "project", "hash"] in commands
+    assert ["spack", "python", "add-to-database.py", "project", "hash"] in commands
+    read.assert_called_once_with("project")
+    environment.install_all.assert_called_once_with()
+    warn.assert_called_once()
+    assert "full installation instead" in warn.call_args.args[0]
+    assert "first" in warn.call_args.args[0]
+    update.assert_called_once()
+
+
+def test_incremental_links_new_files_into_view(install_project, tmp_path):
+    config, run, environment, read, update, _ = install_project
+    first_prefix = Path(config["first_prefix"])
+    view_root = tmp_path / "view"
+    (first_prefix / "lib").mkdir()
+    new_library = first_prefix / "lib" / "libnew.so"
+    new_library.touch()
+    changed_library = first_prefix / "lib" / "libchanged.so"
+    changed_library.touch()
+    (view_root / "lib").mkdir(parents=True)
+    existing_link = view_root / "lib" / "libchanged.so"
+    existing_link.symlink_to("/somewhere/else/libchanged.so")
+    environment.default_view.root = str(view_root)
+    environment.default_view.projections = {}
+
+    def run_command(command, **kwargs):
+        output = ""
+        if command[2].endswith("/first"):
+            output = (
+                f"-- Install configuration: \"RelWithDebInfo\"\n"
+                f"-- Installing: {new_library}\n"
+                f"-- Installing: {changed_library}\n"
+                f"-- Installing: {first_prefix}/.spack/install_manifest.json\n"
+                f"-- Up-to-date: {first_prefix}/lib/libold.so\n"
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    run.side_effect = run_command
+    install.process(install_args(True))
+
+    read.assert_called_once_with("project")
+    environment.install_all.assert_not_called()
+    assert Path(os.readlink(view_root / "lib" / "libnew.so")) == new_library
+    assert os.readlink(existing_link) == "/somewhere/else/libchanged.so"
+    assert not (view_root / ".spack").exists()
+    assert not (view_root / "lib" / "libold.so").exists()
+    update.assert_called_once()
