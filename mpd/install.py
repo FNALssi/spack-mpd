@@ -15,11 +15,16 @@ ALIASES = ["i"]
 
 
 def setup_subparser(subparsers):
-    subparsers.add_parser(
+    install = subparsers.add_parser(
         SUBCOMMAND,
         description="install (and build if necessary) repositories",
         aliases=ALIASES,
         help="install built repositories",
+    )
+    install.add_argument(
+        "--incremental",
+        action="store_true",
+        help="install built packages without rerunning Spack installation steps",
     )
 
 
@@ -46,11 +51,20 @@ def process(args):
             tty.error(f"Package {pkg} has not been built yet. Please run 'spack mpd build' first.")
             return
 
+    if args.incremental:
+        tty.warn(
+            "Incremental installation skips Spack installation and view updates. "
+            "Run a full 'spack mpd install' if this is the first install, packages or "
+            "their Spack specifications have changed, or install directories or the "
+            "environment view are missing or need to be rebuilt."
+        )
+
     # Make sure install directories are created so add-to-database doesn't complain
-    for pkg in packages:
-        if preset_obj[pkg + "_HASH"] is not None:
-            all_arguments = ["spack", "python", "ensure-install-directory.py", project_name, preset_obj[pkg + "_HASH"]]
-            subprocess.run(all_arguments, stdout=stdout, cwd = file_dir)
+    if not args.incremental:
+        for pkg in packages:
+            if preset_obj[pkg + "_HASH"] is not None:
+                all_arguments = ["spack", "python", "ensure-install-directory.py", project_name, preset_obj[pkg + "_HASH"]]
+                subprocess.run(all_arguments, stdout=stdout, cwd = file_dir)
 
     for pkg in packages:
         all_arguments = ["cmake", "--install", project_config["build"] + "/" + pkg]
@@ -64,16 +78,17 @@ def process(args):
 
         subprocess.run(all_arguments, stdout=stdout)
 
-        if preset_obj[pkg + "_HASH"] is not None:
+        if not args.incremental and preset_obj[pkg + "_HASH"] is not None:
             all_arguments = ["spack", "python", "add-to-database.py", project_name, preset_obj[pkg + "_HASH"]]
             subprocess.run(all_arguments, stdout=stdout, cwd = file_dir)
 
-    tty.msg(gray("Installing environment"))
-    # Now install the environment
-    env = ev.read(project_name)
-    with env, env.write_transaction():
-        env.install_all()
-        env.write()
+    if not args.incremental:
+        tty.msg(gray("Installing environment"))
+        # Now install the environment
+        env = ev.read(project_name)
+        with env, env.write_transaction():
+            env.install_all()
+            env.write()
 
     update(project_config, installed_at=datetime.now().replace(microsecond=0).isoformat(" "))
     print()
