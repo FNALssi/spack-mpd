@@ -6,6 +6,7 @@ import contextlib
 import re
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -605,6 +606,33 @@ def test_verify_promoted_dependencies_reports_recipe_violation(capsys, default_m
     assert "dependency types: link" in error
     assert "recipe constraint: libelf@1:" in error
     assert "result: libelf@0.8.13" in error
+
+
+@pytest.mark.parametrize("apis", ["public", "private", "both"])
+def test_add_concrete_root_supports_spack_registration_apis(apis):
+    constraint = Spec("callpath@=1.0")
+    selected = Mock(concrete=True)
+    selected.satisfies.return_value = True
+    calls = []
+    environment = SimpleNamespace(add=lambda root: calls.append(("add", root)))
+    public = Mock(side_effect=lambda *args: calls.append(("public", *args)))
+    private = Mock(side_effect=lambda *args: calls.append(("private", *args)))
+    if apis in ("public", "both"):
+        environment.add_concrete_spec = public
+    if apis in ("private", "both"):
+        environment._add_concrete_spec = private
+
+    add_concrete_root(environment, constraint, selected)
+
+    expected_api = "private" if apis == "private" else "public"
+    assert calls == [
+        ("add", constraint),
+        (expected_api, constraint, selected.copy.return_value),
+    ]
+    selected.satisfies.assert_called_once_with(constraint)
+    selected.copy.assert_called_once_with()
+    if apis == "both":
+        private.assert_not_called()
 
 
 @pytest.fixture

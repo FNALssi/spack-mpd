@@ -136,11 +136,14 @@ def install_status(spec):
 def add_concrete_root(env, constraint, selected_spec):
     """Register a readable manifest root with an existing, possibly uninstalled DAG.
 
-    Spack 1.1 has no public API for associating an abstract root with a concrete
-    spec. Its internal registration keeps the lockfile and package provenance
-    synchronized when the caller subsequently invokes Environment.write().
+    Prefer Spack's public registration API, falling back to the private API
+    used by older versions. Registration keeps the lockfile and package
+    provenance synchronized when the caller invokes Environment.write().
     """
     if not selected_spec.concrete or not selected_spec.satisfies(constraint):
         raise ValueError(f"Cannot project {selected_spec} as root {constraint}")
+    register = getattr(env, "add_concrete_spec", None)
+    if register is None:
+        register = env._add_concrete_spec
     env.add(constraint)
-    env._add_concrete_spec(constraint, selected_spec.copy())
+    register(constraint, selected_spec.copy())
