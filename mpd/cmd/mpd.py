@@ -7,7 +7,7 @@ description = "develop multiple packages using Spack for external software"
 section = "developer"
 level = "long"
 
-_VERSION = "0.4.2"
+_VERSION = "0.5.0"
 
 subcommands = [
     "build",
