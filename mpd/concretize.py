@@ -186,8 +186,10 @@ function(develop pkg)
   set(CMAKE_INSTALL_RPATH_USE_LINK_PATH OFF)
   foreach(prefix IN LISTS ${{pkg}}_INSTALL_RPATH_PREFIXES)
     if(prefix IN_LIST _MPD_DEVELOPED_PREFIXES)
-      # Reserve conventional destinations for developed libraries not yet installed.
+      # Only installed artifacts use these destinations. Do not inspect older
+      # installations of developed packages: their libraries may have a stale ABI.
       list(APPEND CMAKE_INSTALL_RPATH "${{prefix}}/lib" "${{prefix}}/lib64")
+      continue()
     endif()
     set(library_dirs "")
     set(pending_dirs "${{prefix}}")
@@ -225,9 +227,9 @@ function(develop pkg)
     list(APPEND CMAKE_INSTALL_RPATH ${{library_dirs}})
   endforeach()
   list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
-  # Reserve load-command space for installation, and keep view-based build discovery.
-  list(APPEND CMAKE_BUILD_RPATH ${{CMAKE_INSTALL_RPATH}})
-  list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
+  # Keep the preset's dependency-view BUILD_RPATH separate from INSTALL_RPATH.
+  # CMake adds linked build-tree library directories automatically; installed
+  # developed-package paths could instead load incompatible older libraries.
   add_subdirectory("${{MPD_SOURCE_DIR}}/${{pkg}}" "${{CMAKE_BINARY_DIR}}/${{pkg}}")
   install(CODE "execute_process(COMMAND spack python add-to-database.py\\
                                         {project_name} ${{${{pkg}}_HASH}}\\

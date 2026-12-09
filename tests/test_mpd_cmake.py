@@ -199,6 +199,11 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rpath.txt" "${CMAKE_INSTALL_RPATH}")
          ("other-package", "other-hash", str(developed_dependency))],
     )
     concretize.cmake_lists(cfg, [("package", "hash", str(developed))], False)
+    # Stale installations must not influence discovery for developed packages.
+    for prefix in (developed, developed_dependency):
+        stale = prefix / "stale-plugins"
+        stale.mkdir(parents=True)
+        (stale / "libstale.dylib").touch()
     for path in [headers / "include" / "only.h", static / "lib" / "libonly.a",
                  static / "lib64" / "tool.py", static / "share" / "data.txt"]:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -390,7 +395,18 @@ install(TARGETS dependency LIBRARY DESTINATION oneapi/tbb/lib)
         assert augmentation == "OFF"
         assert str(view) not in rpath
         build_rpath = (Path(cfg["build"]) / name / "build-rpath.txt").read_text().split(";")
-        assert build_rpath == [str(view / "lib"), *expected]
+        assert build_rpath == [str(view / "lib")]
+        # Inspect actual load commands too, including CMake's automatic RPATHs.
+        build_binaries = [Path(cfg["build"]) / name / f"lib{name}{suffix}"]
+        if name == "first-checkout":
+            build_binaries.append(Path(cfg["build"]) / name / "example")
+        for binary in build_binaries:
+            commands = subprocess.run(
+                [inspector, "-l" if sys.platform == "darwin" else "-d", str(binary)],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            assert str(first_prefix) not in commands
+            assert str(second_prefix) not in commands
         # Install the subdirectory directly, without MPD's Spack registration hooks.
         result = subprocess.run(
             [
