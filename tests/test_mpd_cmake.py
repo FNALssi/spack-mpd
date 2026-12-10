@@ -53,7 +53,28 @@ def test_cmake_files_are_written_to_metadata(monkeypatch, tmp_path):
     assert (metadata / "CMakePresets.json").exists()
     assert not (Path(cfg["source"]) / "CMakeLists.txt").exists()
     develop = (metadata / "develop.cmake").read_text()
-    assert 'add_subdirectory("${MPD_SOURCE_DIR}/${pkg}" "${CMAKE_BINARY_DIR}/${pkg}")' in develop
+    assert 'include("${CMAKE_CURRENT_LIST_DIR}/MPDDevelop.cmake")' in develop
+    assert 'set(MPD_PROJECT_NAME "example")' in develop
+    assert f'set(CWD "{Path(concretize.__file__).resolve().parent}")' in develop
+    assert "function(develop pkg)" not in develop
+    helper = metadata / "MPDDevelop.cmake"
+    original = Path(concretize.__file__).resolve().parent / "MPDDevelop.cmake"
+    assert helper.read_bytes() == original.read_bytes()
+    assert (
+        'add_subdirectory("${MPD_SOURCE_DIR}/${pkg}" "${CMAKE_BINARY_DIR}/${pkg}")'
+    ) in helper.read_text()
+
+
+def test_cmake_develop_refreshes_copied_helper(tmp_path):
+    cfg = project(tmp_path)
+    concretize.cmake_develop(cfg, {}, {}, [])
+    helper = Path(cfg["top"]) / ".mpd" / "MPDDevelop.cmake"
+    helper.write_text("stale helper")
+
+    concretize.cmake_develop(cfg, {}, {}, [])
+
+    original = Path(concretize.__file__).resolve().parent / "MPDDevelop.cmake"
+    assert helper.read_bytes() == original.read_bytes()
 
 
 @pytest.mark.parametrize("args", [[], ["-DOPTION:BOOL=ON"]])
