@@ -122,6 +122,7 @@ def cmake_develop(project_config, package_cmake_args, install_prefixes, dependen
     file_dir = Path(__file__).resolve().parent
     shutil.copyfile(file_dir / "MPDDevelop.cmake", output_path / "MPDDevelop.cmake")
     with open(output_path / "develop.cmake", "w") as out:
+        out.write('include("${CMAKE_CURRENT_LIST_DIR}/MPDDevelop.cmake")\n\n')
         out.write("# Snapshot incoming cache values before any developed package is configured.\n")
         variables = dict.fromkeys(
             match.group(1)
@@ -129,16 +130,10 @@ def cmake_develop(project_config, package_cmake_args, install_prefixes, dependen
             for arg in args
             if (match := CMAKE_CACHE_VARIABLE_PATTERN.match(arg))
         )
+        out.write("mpd_snapshot_cache(\n")
         for variable in variables:
-            out.write(
-                f"""if(DEFINED CACHE{{{variable}}})
-  set(_MPD_CACHE_{variable} "$CACHE{{{variable}}}")
-else()
-  unset(_MPD_CACHE_{variable})
-endif()
-"""
-            )
-        out.write("\n")
+            out.write(f'  "{cmake_string(variable)}"\n')
+        out.write(")\n\n")
         for name, args in package_cmake_args.items():
             source_name = project_config["srcs"].get(name, name)
             out.write(
@@ -167,7 +162,6 @@ endif()
             f"""set(CWD "{cmake_string(file_dir)}")
 set(MPD_SOURCE_DIR "{cmake_string(project_config['source'])}")
 set(MPD_PROJECT_NAME "{cmake_string(project_name)}")
-include("${{CMAKE_CURRENT_LIST_DIR}}/MPDDevelop.cmake")
 """
         )
 

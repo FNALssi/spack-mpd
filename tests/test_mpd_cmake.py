@@ -77,6 +77,49 @@ def test_cmake_develop_refreshes_copied_helper(tmp_path):
     assert helper.read_bytes() == original.read_bytes()
 
 
+def test_cache_snapshots_preserve_values_and_clear_missing_variables(tmp_path):
+    cmake = shutil.which("cmake")
+    if not cmake:
+        pytest.skip("CMake is required to test cache snapshots")
+    cfg = project(tmp_path)
+    concretize.cmake_develop(
+        cfg,
+        {"first": ["-DSHARED:BOOL=ON", "-DEMPTY:STRING=default"],
+         "second": ["-DSHARED:BOOL=OFF", "-DMISSING:STRING=default"]},
+        {}, [],
+    )
+    metadata = Path(cfg["top"]) / ".mpd"
+    develop = (metadata / "develop.cmake").read_text()
+    assert 'mpd_snapshot_cache(\n  "SHARED"\n  "EMPTY"\n  "MISSING"\n)' in develop
+    assert "if(DEFINED CACHE{" not in develop
+    (metadata / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.24)
+project(example LANGUAGES NONE)
+set(SHARED [==[a;b"${literal}]==] CACHE STRING "")
+set(SHARED normal-shadow)
+set(EMPTY "" CACHE STRING "")
+set(MISSING normal-only)
+set(_MPD_CACHE_MISSING stale)
+include(develop.cmake)
+if(NOT _MPD_CACHE_SHARED STREQUAL [==[a;b"${literal}]==])
+  message(FATAL_ERROR "Cache value was not preserved")
+endif()
+if(NOT DEFINED _MPD_CACHE_EMPTY OR NOT _MPD_CACHE_EMPTY STREQUAL "")
+  message(FATAL_ERROR "Empty cache value was not preserved")
+endif()
+if(DEFINED _MPD_CACHE_MISSING)
+  message(FATAL_ERROR "Missing cache variable retained a stale snapshot")
+endif()
+mpd_snapshot_cache()
+"""
+    )
+    result = subprocess.run(
+        [cmake, "-S", str(metadata), "-B", cfg["build"]],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("args", [[], ["-DOPTION:BOOL=ON"]])
 def test_develop_metadata_section_headers(tmp_path, args):
     cfg = project(tmp_path)

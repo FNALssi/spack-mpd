@@ -46,6 +46,18 @@ endfunction()
 ]==] ALL_COMPONENTS)
 endif()
 
+# A macro keeps the snapshots in the including directory's scope.
+macro(mpd_snapshot_cache)
+  foreach(_mpd_cache_variable ${ARGV})
+    if(DEFINED CACHE{${_mpd_cache_variable}})
+      set(_MPD_CACHE_${_mpd_cache_variable} "$CACHE{${_mpd_cache_variable}}")
+    else()
+      unset(_MPD_CACHE_${_mpd_cache_variable})
+    endif()
+  endforeach()
+  unset(_mpd_cache_variable)
+endmacro()
+
 function(_mpd_finalize_targets directory)
   get_property(targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
   foreach(target IN LISTS targets)
