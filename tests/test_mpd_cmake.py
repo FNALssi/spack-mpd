@@ -258,7 +258,8 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rpath.txt" "${CMAKE_INSTALL_RPATH}")
         assert rpath == expected
 
 
-def test_install_rpaths_use_package_installations(tmp_path):
+@pytest.mark.parametrize("many_rpaths", [False, True])
+def test_install_rpaths_use_package_installations(tmp_path, many_rpaths):
     cmake = shutil.which("cmake")
     if not cmake or not shutil.which("cc"):
         pytest.skip("CMake and a C compiler are required to test target RPATH configuration")
@@ -298,25 +299,38 @@ add_executable(example main.c)
 target_link_libraries(example PRIVATE first-checkout)
 install(TARGETS example RUNTIME DESTINATION bin)
 """
+        plugin_source = source / "plugins"
+        plugin_source.mkdir()
+        (plugin_source / "plugin.c").write_text("int plugin(void) { return 0; }\n")
+        (plugin_source / "CMakeLists.txt").write_text(
+            f"""add_library({name}-plugin MODULE plugin.c)
+install(TARGETS {name}-plugin LIBRARY DESTINATION lib)
+"""
+        )
+        extra += "\nadd_subdirectory(plugins)"
         (source / "library.c").write_text(library)
         (source / "CMakeLists.txt").write_text(
             """cmake_minimum_required(VERSION 3.24)
 project(PACKAGE_NAME LANGUAGES C)
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 add_library(${PROJECT_NAME} SHARED library.c)
 EXTRA_TARGETS
 install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION lib)
-get_target_property(rpath ${PROJECT_NAME} INSTALL_RPATH)
-get_target_property(augmentation ${PROJECT_NAME} INSTALL_RPATH_USE_LINK_PATH)
 get_target_property(build_rpath ${PROJECT_NAME} BUILD_RPATH)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rpath.txt"
-     "${rpath}|${augmentation}")
+string(CONCAT rpath_contents "$<TARGET_PROPERTY:${PROJECT_NAME},INSTALL_RPATH>|"
+       "$<TARGET_PROPERTY:${PROJECT_NAME},INSTALL_RPATH_USE_LINK_PATH>")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rpath.txt"
+     CONTENT "${rpath_contents}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-rpath.txt" "${build_rpath}")
 """.replace("PACKAGE_NAME", name).replace("EXTRA_TARGETS", extra)
         )
     concretize.make_cmake_files(
         cfg,
         {},
-        [("second", "second-hash", str(second_prefix)), ("first", "first-hash", str(first_prefix))],
+        [
+            ("second", "second-hash", str(second_prefix)),
+            ("first", "first-hash", str(first_prefix)),
+        ],
         cetmodules4=False,
         view_path=view,
         install_prefixes={
@@ -355,6 +369,16 @@ install(TARGETS dependency LIBRARY DESTINATION oneapi/tbb/lib)
         result = subprocess.run(command, capture_output=True, text=True)
         assert result.returncode == 0, result.stdout + result.stderr
     (view / "lib" / ("libdependency" + suffix)).symlink_to(nested / ("libdependency" + suffix))
+    extra_library_dirs = []
+    if many_rpaths:
+        # Exceed max_install_names padding with dozens of new, long LC_RPATHs.
+        for index in range(60):
+            directory = dependency_prefix / (f"plugins-{index:02d}-" + "long-path-" * 8)
+            directory.mkdir()
+            (directory / ("libdependency" + suffix)).symlink_to(
+                nested / ("libdependency" + suffix)
+            )
+            extra_library_dirs.append(directory)
     metadata = Path(cfg["top"]) / ".mpd"
     presets = json.loads((metadata / "CMakePresets.json").read_text())
     cache = presets["configurePresets"][0]["cacheVariables"]
@@ -390,7 +414,7 @@ install(TARGETS dependency LIBRARY DESTINATION oneapi/tbb/lib)
         rpath, augmentation = (Path(cfg["build"]) / name / "rpath.txt").read_text().split("|")
         expected = [str(prefix / lib) for prefix in prefixes for lib in ("lib", "lib64")]
         if name == "first-checkout":
-            expected.append(str(nested))
+            expected.extend(sorted(str(path) for path in [nested, *extra_library_dirs]))
         assert rpath.split(";") == expected
         assert augmentation == "OFF"
         assert str(view) not in rpath
@@ -398,6 +422,7 @@ install(TARGETS dependency LIBRARY DESTINATION oneapi/tbb/lib)
         assert build_rpath == [str(view / "lib")]
         # Inspect actual load commands too, including CMake's automatic RPATHs.
         build_binaries = [Path(cfg["build"]) / name / f"lib{name}{suffix}"]
+        build_binaries.append(Path(cfg["build"]) / name / "plugins" / f"lib{name}-plugin.so")
         if name == "first-checkout":
             build_binaries.append(Path(cfg["build"]) / name / "example")
         for binary in build_binaries:
@@ -418,6 +443,7 @@ install(TARGETS dependency LIBRARY DESTINATION oneapi/tbb/lib)
         )
         assert result.returncode == 0, result.stdout + result.stderr
         binaries = [prefixes[0] / "lib" / f"lib{name}{suffix}"]
+        binaries.append(prefixes[0] / "lib" / f"lib{name}-plugin.so")
         if name == "first-checkout":
             binaries.append(first_prefix / "bin" / "example")
         for binary in binaries:
